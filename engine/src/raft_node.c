@@ -73,19 +73,18 @@ typedef struct {
     int      reachable;  /* edge-triggered; -1 = never tried          */
     uint64_t inflight;   /* correlation id outstanding, 0 = none      */
     /*
-     * When the request now outstanding was SENT, and how far back an
-     * answer to it proves this peer still follows us.
+     * The last request this peer ANSWERED, which is how far back it proves
+     * it still follows us. An ack says the peer had not moved to a higher
+     * term when it PROCESSED the request, and nothing about any earlier
+     * instant; so a read barrier is covered only by an answer to a request
+     * issued after it.
      *
-     * A read barrier turns on this distinction and nothing else does.
-     * An ack proves the peer had not moved to a higher term at the
-     * moment it PROCESSED the request -- which is at or after the send,
-     * and says nothing about any earlier instant. So a barrier taken at
-     * T is covered by an ack only if the request it answers went out at
-     * or after T; `ack_at` (when the answer arrived) is the wrong stamp
-     * and would confirm a barrier with evidence predating it.
+     * By correlation id, which only goes up, and not by a clock: `now`
+     * moves on a tick, so a process that stalls, wakes, and is asked for a
+     * read before its next one would take a barrier with the time of a
+     * heartbeat sent before the stall, and be confirmed by the answer.
      */
-    int64_t  sent_at;
-    int64_t  ack_covers;
+    uint64_t answered;
 
     /*
      * A snapshot transfer in flight to this peer. `installing` is what
@@ -263,6 +262,7 @@ struct raft_node {
      * the log has taken effect here. See config_busy. */
     uint64_t term_start;
     uint64_t applied;
+    uint64_t plain_to;      /* no CONFIG from `applied` to here (commit_shared_config) */
     struct { uint64_t peer, corr; } pending[RN_MAX_PENDING];
     uint32_t npending;
 
@@ -278,9 +278,10 @@ struct raft_node {
     int64_t  transfer_deadline;
 
     /*
-     * Read barriers. `started` is the instant the barrier was taken, and
-     * confirming it means a quorum of voters has since been shown to
-     * still follow us (rn_peer's ack_covers). `state` is 0 waiting,
+     * Read barriers. `after` is the last request issued before the barrier
+     * was taken, and confirming it means a quorum of voters has answered a
+     * later one (rn_peer's `answered`). `started` only bounds how long it
+     * waits. `state` is 0 waiting,
      * 1 confirmed, -1 lost -- and an entry stays until the host releases
      * it, because the host is what turns a state into an answer.
      */
@@ -289,6 +290,7 @@ struct raft_node {
         int      state;
         uint64_t token;
         int64_t  started;
+        uint64_t after;
     } reads[RN_MAX_READS];
     uint64_t read_seq;
 
@@ -438,7 +440,9 @@ void rn_free(raft_node *n) {
 }
 
 void rn_set_log(raft_node *n, elog *log) {
-    if (log) n->log = log;
+    if (!log) return;
+    n->log = log;
+    n->plain_to = 0;
 }
 
 void rn_set_timing(raft_node *n, int64_t min_election, int64_t max_election,
@@ -566,6 +570,15 @@ int rn_set_members(raft_node *n, const uint8_t *members, uint32_t len) {
     dbuf_free(&n->adopted);
     n->adopted = adopted;          /* moved, not copied */
 
+    /* The answer below may be what gets a member switched off, so that the
+     * change committed has to survive this one's next restart. */
+    if (n->config_in_flight && n->commit_index > elog_commit_index(n->log) &&
+        n->commit_index <= elog_last_index(n->log)) {
+        e = elog_set_commit_index(n->log, n->commit_index);
+        if (e) return e;
+    }
+    if (n->config_in_flight && (e = elog_sync(n->log))) return e;
+
     /* A set is in force, so no change is in flight, and anyone waiting on
      * one has their answer. */
     n->config_in_flight = 0;
@@ -655,21 +668,17 @@ static void advance_commit(raft_node *n);
 /* ---- read barriers (section 6.4) ---------------------------------------- */
 
 /*
- * Has a quorum of voters been shown to still follow us since `since`?
+ * Has a quorum of voters answered something issued after request `after`?
  *
  * Self counts when self is a voter -- we follow ourselves by
  * construction -- which is exactly what lets a single-voter group
  * confirm a barrier without sending anything.
- *
- * `ack_covers` and not `ack_at`: the question is not when an answer
- * ARRIVED but how far back it vouches for, which is when the request it
- * answers went out.
  */
-static int quorum_covers(const raft_node *n, int64_t since) {
+static int quorum_covers(const raft_node *n, uint64_t after) {
     uint32_t live = n->self_voting ? 1u : 0u;
     for (uint32_t i = 0; i < n->npeers; i++) {
         if (!n->peers[i].voting) continue;
-        if (n->peers[i].ack_covers >= since) live++;
+        if (n->peers[i].answered > after) live++;
     }
     return live >= rn_quorum(n);
 }
@@ -686,11 +695,11 @@ static int quorum_covers(const raft_node *n, int64_t since) {
  */
 static int check_reads(raft_node *n) {
     int waiting = 0;
-    int64_t oldest = 0;
+    uint64_t oldest = 0;
     for (uint32_t i = 0; i < RN_MAX_READS; i++) {
         if (!n->reads[i].used || n->reads[i].state) continue;
-        if (quorum_covers(n, n->reads[i].started)) { n->reads[i].state = 1; continue; }
-        if (!waiting || n->reads[i].started < oldest) oldest = n->reads[i].started;
+        if (quorum_covers(n, n->reads[i].after)) { n->reads[i].state = 1; continue; }
+        if (!waiting || n->reads[i].after < oldest) oldest = n->reads[i].after;
         waiting = 1;
     }
     if (!waiting || n->role != RAFT_LEADER) return BJ_OK;
@@ -698,7 +707,7 @@ static int check_reads(raft_node *n) {
     int first = BJ_OK;
     for (uint32_t i = 0; i < n->npeers; i++) {
         rn_peer *p = &n->peers[i];
-        if (!p->voting || p->inflight || p->ack_covers >= oldest) continue;
+        if (!p->voting || p->inflight || p->answered > oldest) continue;
         int e = replicate_to(n, p);
         if (e && !first) first = e;
     }
@@ -750,8 +759,7 @@ static int become_leader(raft_node *n) {
         n->peers[i].match = 0;
         /* Acks from a previous term say nothing about this one. */
         n->peers[i].ack_at = INT64_MIN;
-        n->peers[i].sent_at = INT64_MIN;
-        n->peers[i].ack_covers = INT64_MIN;
+        n->peers[i].answered = 0;
         n->peers[i].inflight = 0;
     }
     set_role(n, RAFT_LEADER);
@@ -1054,7 +1062,6 @@ static int install_send(raft_node *n, rn_peer *p) {
         e = queue(n, p->id, corr, 0, msg.data, msg.len);
         if (!e) {
             p->inflight = corr;
-            p->sent_at = n->now;
             p->chunk_done = ch.is_done;
             p->cursor_file = ch.next_file;
             p->cursor_offset = ch.next_offset;
@@ -1305,9 +1312,48 @@ static int create_staged(void *vctx, uint32_t i, const uint8_t *el, size_t el_le
         bj_io io;
         e = c->n->ns->open(c->n->ns->ctx, (const char *)name.data, (uint32_t)name.len,
                            BJ_NS_CREATE | BJ_NS_TRUNC, &io);
+        /* Synced here because a file with no bytes gets no chunk to be
+         * synced by, and one that is lost voids the whole generation. */
+        if (!e && io.sync) e = io.sync(io.ctx);
         if (!e && io.close) io.close(io.ctx);
     }
     dbuf_free(&name);
+    return e;
+}
+
+/*
+ * The generation's config with the member set in it. The set rides the
+ * install beside the manifest; recorded in it as well, a restart can still
+ * find it when the log's own CONFIG entries are compacted away.
+ */
+static int config_with_members(const uint8_t *config, uint32_t len,
+                               const uint8_t *members, uint32_t members_len, dbuf *out) {
+    bj_builder *b = bj_builder_new();
+    if (!b) return BJ_ERR_OOM;
+    int e = bj_begin_object(b);
+    if (!e && len) {
+        cur c = { config, len, 0 };
+        uint32_t count = 0;
+        e = object_begin(&c, &count);
+        for (uint32_t i = 0; !e && i < count; i++) {
+            const uint8_t *k; uint32_t klen;
+            if ((e = take_key(&c, &k, &klen))) break;
+            size_t start = c.pos;
+            if ((e = skip_value(&c))) break;
+            if (name_eq(k, klen, "members")) continue;
+            e = bj_put_key(b, k, klen);
+            if (!e) e = bj_put_raw(b, c.d + start, (uint32_t)(c.pos - start));
+        }
+    }
+    if (!e) e = bj_put_key(b, (const uint8_t *)"members", 7);
+    if (!e) e = bj_put_raw(b, members, members_len);
+    if (!e) e = bj_end_object(b);
+    if (!e) {
+        size_t n = 0;
+        const uint8_t *d = bj_builder_data(b, &n);
+        e = d ? dbuf_put(out, d, n) : BJ_ERR_STATE;
+    }
+    bj_builder_free(b);
     return e;
 }
 
@@ -1389,9 +1435,18 @@ static int install_commit(raft_node *n) {
      * store, and the leader sends the latter. */
     if (config && config_len && config[0] == BJ_TYPE_NULL) { config = NULL; config_len = 0; }
 
-    dbuf manifest = {0};
-    e = sst_manifest_encode(n->recv.index, n->recv.term, config, config_len,
-                            files.data, (uint32_t)files.len, &manifest);
+    dbuf manifest = {0}, with = {0};
+    uint32_t members_len = 0;
+    const uint8_t *members = rec_raw(n->recv.manifest.data, (uint32_t)n->recv.manifest.len,
+                                     "members", &members_len);
+    if (members && members_len) {
+        e = config_with_members(config, config_len, members, members_len, &with);
+        config = with.data;
+        config_len = (uint32_t)with.len;
+    }
+    if (!e) e = sst_manifest_encode(n->recv.index, n->recv.term, config, config_len,
+                                    files.data, (uint32_t)files.len, &manifest);
+    dbuf_free(&with);
     dbuf_free(&files);
     if (!e) {
         dbuf name = {0};
@@ -1406,6 +1461,7 @@ static int install_commit(raft_node *n) {
                  * generation that adopts after a crash and has no files. */
                 if (!e && io.sync) e = io.sync(io.ctx);
                 if (io.close) io.close(io.ctx);
+                if (!e && n->ns->sync) e = n->ns->sync(n->ns->ctx);
             }
         }
         dbuf_free(&name);
@@ -1564,7 +1620,13 @@ static int handle_install(raft_node *n, uint64_t corr,
 /* ---- adopting one ------------------------------------------------------- */
 
 elog    *rn_log(const raft_node *n)            { return n ? n->log : NULL; }
-int      rn_adopt_pending(const raft_node *n)  { return n && n->adopt.pending; }
+
+/* An install the log has caught up with while it waited is not pending any
+ * more: adopting it would only move this member's state backwards. */
+int rn_adopt_pending(const raft_node *n) {
+    return n && n->adopt.pending &&
+           !(n->adopt.index <= n->commit_index && n->adopt.index <= elog_last_index(n->log));
+}
 uint64_t rn_adopt_boundary(const raft_node *n) { return n ? n->adopt.index : 0; }
 
 /* Each {role, name} of the adopted generation's `config.live` -- the map
@@ -1694,6 +1756,81 @@ static int is_live(void *vctx, const char *role, uint32_t role_len,
     return 0;
 }
 
+/* A log in memory: how a fresh one gets its base, term and vote together,
+ * before any of it is on a disk. */
+static uint64_t mem_size(void *ctx) { return ((dbuf *)ctx)->len; }
+static int64_t mem_read(void *ctx, uint64_t off, uint8_t *buf, uint32_t len) {
+    const dbuf *m = (const dbuf *)ctx;
+    if (off >= m->len) return 0;
+    if (len > m->len - off) len = (uint32_t)(m->len - off);
+    memcpy(buf, m->data + off, len);
+    return len;
+}
+static int32_t mem_write(void *ctx, uint64_t off, const uint8_t *buf, uint32_t len) {
+    dbuf *m = (dbuf *)ctx;
+    if (off != m->len) return BJ_ERR_RANGE;     /* a log only ever appends */
+    return dbuf_put(m, buf, len);
+}
+static bj_io mem_io(dbuf *m) {
+    bj_io io;
+    memset(&io, 0, sizeof io);
+    io.ctx = m;
+    io.size = mem_size;
+    io.read = mem_read;
+    io.write = mem_write;
+    return io;
+}
+
+int rn_rebase_log(elog *from, const bj_io *dst, uint64_t base, uint64_t base_term,
+                  elog **fresh) {
+    if (!from || !dst || !fresh) return BJ_ERR_STATE;
+    *fresh = NULL;
+    int e = elog_sync(from);        /* a compaction copies only what is synced */
+    if (e) return e;
+
+    uint64_t have = 0;
+    if (elog_term_at(from, base, &have) == BJ_OK && have == base_term) {
+        e = elog_compact(from, dst, base, base_term);
+    } else {
+        /* A log based at term T refuses a hard state under T. The snapshot
+         * is newer knowledge: take its term, and drop a vote that belonged
+         * to an older one. */
+        uint64_t term = elog_current_term(from), voted = elog_voted_for(from);
+        if (term < base_term) { term = base_term; voted = EL_VOTED_NONE; }
+        dbuf m = {0};
+        bj_io mio = mem_io(&m);
+        elog *blank = elog_create_at(&mio, base, base_term);
+        if (!blank) e = BJ_ERR_OOM;
+        if (!e) e = elog_set_hard_state(blank, term, voted);
+        if (!e) e = elog_compact(blank, dst, base, base_term);
+        elog_free(blank);
+        dbuf_free(&m);
+    }
+    if (!e && dst->sync) e = dst->sync(dst->ctx);
+    if (!e && !(*fresh = elog_open(dst))) e = BJ_ERR_STATE;
+    return e;
+}
+
+elog *rn_first_log(const bj_io *io) {
+    const uint64_t size = io->size(io->ctx);
+    if (size) {
+        elog *found = elog_open(io);
+        if (found || !io->truncate) return found;
+        dbuf m = {0};
+        bj_io mio = mem_io(&m);
+        elog *newborn = elog_create(&mio);
+        int torn = newborn && !elog_sync(newborn) && size <= m.len;
+        elog_free(newborn);
+        dbuf_free(&m);
+        if (!torn || io->truncate(io->ctx, 0)) return NULL;
+    }
+    /* Synced before anything is written after it, which is what makes the
+     * length above a proof. */
+    elog *lg = elog_create(io);
+    if (lg && elog_sync(lg)) { elog_free(lg); lg = NULL; }
+    return lg;
+}
+
 void rn_swap_log(raft_node *n, elog *fresh, const bj_io *io, elog **old) {
     if (!n || !fresh || !old) return;
     /* A swap replaces a log this node already owned -- a prior install's
@@ -1707,6 +1844,7 @@ void rn_swap_log(raft_node *n, elog *fresh, const bj_io *io, elog **old) {
         *old = n->log;
     }
     n->log = fresh;
+    n->plain_to = 0;
     if (io) n->own_io = *io;
     else    memset(&n->own_io, 0, sizeof n->own_io);
     n->owns_log = 1;
@@ -1723,12 +1861,6 @@ int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old) 
     int e = sst_latest(n->store, &latest, &has);
     if (!e && !has) e = RAFT_ERR_CAPACITY;
     if (e) { dbuf_free(&latest); return e; }
-
-    /* The hard state has to outlive the log that holds it: a fresh log
-     * starts at term 0 having voted for nobody, and a node that forgot
-     * its vote can vote twice in one term. */
-    uint64_t hard_term = elog_current_term(n->log);
-    uint64_t hard_voted = elog_voted_for(n->log);
 
     /* Stale live files first -- the ones this generation does not
      * restore. A journal left behind is the sharp one: recovery would
@@ -1767,20 +1899,14 @@ int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old) 
         e = n->ns->open(n->ns->ctx, (const char *)log_name.data, (uint32_t)log_name.len,
                         BJ_NS_CREATE | BJ_NS_TRUNC, &io);
         if (!e) {
-            /* elog_create_at copies the vtable, so this stack io is
-             * safe to pass -- but the HANDLE behind it is not closed by
+            /* The log copies the vtable, so this stack io is safe to
+             * pass -- but the HANDLE behind it is not closed by
              * elog_free, which is why it is kept below. */
-            fresh = elog_create_at(&io, n->adopt.index, n->adopt.term);
-            if (!fresh) e = BJ_ERR_OOM;
+            e = rn_rebase_log(n->log, &io, n->adopt.index, n->adopt.term, &fresh);
+            if (!e && n->ns->sync) e = n->ns->sync(n->ns->ctx);
         }
     }
     dbuf_free(&log_name);
-    if (e) {
-        if (io.close) io.close(io.ctx);
-        return e;
-    }
-
-    if (hard_term > 0) e = elog_set_hard_state(fresh, hard_term, hard_voted);
     if (e) {
         elog_free(fresh);
         if (io.close) io.close(io.ctx);
@@ -1797,6 +1923,7 @@ int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old) 
     if (n->adopt.members.len)
         rn_set_members(n, n->adopt.members.data, (uint32_t)n->adopt.members.len);
 
+    n->applied = n->adopt.index;
     n->adopt.pending = 0;
     n->adopt.members.len = 0;
     return BJ_OK;
@@ -1845,7 +1972,7 @@ static int replicate_to(raft_node *n, rn_peer *p) {
     if (!e) {
         uint64_t corr = fresh_corr(n);
         e = queue(n, p->id, corr, 0, msg.data, msg.len);
-        if (!e) { p->inflight = corr; p->sent_at = n->now; }
+        if (!e) p->inflight = corr;
     }
     dbuf_free(&msg);
     return e;
@@ -2033,7 +2160,13 @@ static void fill_state(const raft_node *n, raft_msg_state *st) {
     st->self_id             = n->self_id;
     st->is_follower         = n->role == RAFT_FOLLOWER;
     st->is_leader           = n->role == RAFT_LEADER;
-    st->self_is_voter       = votes_now(n);
+    /* May this member GRANT a vote? Whether it is a voter is for the
+     * candidate's list to say (section 4.2.2): its own takes effect at
+     * apply, so it can be the older of the two -- a learner that has not
+     * heard it was promoted, a member still needed by one that has not
+     * heard it was removed -- and a refusal there can leave a cluster that
+     * nobody can lead. Only the hold on an emptied disk refuses. */
+    st->self_is_voter       = !(n->blank_hold && elog_last_index(n->log) == 0);
     st->leader_id           = n->leader_id;
     st->commit_index        = n->commit_index;
     st->now                 = n->now;
@@ -2049,7 +2182,10 @@ static void adopt(raft_node *n, const raft_msg_effect *eff, double random01) {
         n->last_leader_contact = eff->new_last_leader_contact;
     }
     if (eff->reset_election_timer) arm_election(n, random01);
-    if (eff->truncated_from) emit(n, RN_EFFECT_TRUNCATED, eff->truncated_from, 0);
+    if (eff->truncated_from) {
+        if (n->plain_to >= eff->truncated_from) n->plain_to = eff->truncated_from - 1;
+        emit(n, RN_EFFECT_TRUNCATED, eff->truncated_from, 0);
+    }
     if (eff->new_commit_index > n->commit_index) {
         n->commit_index = eff->new_commit_index;
         emit(n, RN_EFFECT_COMMIT, n->commit_index, 0);
@@ -2290,6 +2426,43 @@ static int handle_timeout_now(raft_node *n, uint64_t peer, uint64_t corr,
     return reply_with(n, peer, corr, &r);
 }
 
+/*
+ * Two voters, and this one holds a CONFIG entry that the other, leading,
+ * holds too: that is all of them, so it is committed, now. Waiting for the
+ * leader to say so is what strands this member when the change removes that
+ * leader -- its last message is the only one that would say it, and the
+ * quorum it leaves behind includes it.
+ *
+ * `match` is as far as the logs are known to agree. It has to reach an
+ * entry of the leader's own term (section 5.4.2); and only the FIRST change
+ * the host has not applied is decided here, because what follows it is
+ * governed by a set that is not in force yet. Durable before the reply,
+ * since the reply is what lets the leader go.
+ */
+static int commit_shared_config(raft_node *n, uint64_t leader, uint64_t match) {
+    if (n->role != RAFT_FOLLOWER || !n->self_voting || n->voter_count != 2) return BJ_OK;
+    const rn_peer *p = peer_of(n, leader);
+    uint64_t term = 0;
+    if (!p || !p->voting || match <= n->commit_index ||
+        elog_term_at(n->log, match, &term) || term != elog_current_term(n->log)) return BJ_OK;
+
+    uint64_t i = elog_base_index(n->log);
+    if (n->applied > i) i = n->applied;
+    if (n->plain_to > i) i = n->plain_to;       /* each entry is read once */
+    for (i++; i <= match; i++) {
+        int type = 0; const uint8_t *b; size_t blen;
+        int e = elog_get(n->log, i, &term, &type, &b, &blen);
+        if (e) return e;
+        if (type == EL_CONFIG) break;
+        n->plain_to = i;
+    }
+    if (i > match || i <= n->commit_index) return BJ_OK;
+    int e = elog_set_commit_index(n->log, i);
+    if (!e) e = elog_sync(n->log);
+    if (!e) n->commit_index = i;
+    return e;
+}
+
 int rn_handle(raft_node *n, uint64_t corr,
               const uint8_t *msg, uint32_t len, double random01) {
     int kind = -1;
@@ -2346,7 +2519,9 @@ int rn_handle(raft_node *n, uint64_t corr,
     }
     if (!e) {
         adopt(n, &eff, random01);
-        e = queue(n, from, corr, 1, reply.data, reply.len);
+        if (kind == RAFT_MSG_APPEND_ENTRIES && eff.success)
+            e = commit_shared_config(n, from, eff.match_index);
+        if (!e) e = queue(n, from, corr, 1, reply.data, reply.len);
     }
     dbuf_free(&reply);
     return e;
@@ -2504,11 +2679,10 @@ int rn_on_reply(raft_node *n, uint64_t corr, const uint8_t *reply, uint32_t len,
     rn_peer *p = peer_by_corr(n, corr);
     if (p) {
         p->inflight = 0;
-        /* Whatever this answer turns out to say, it answers a request
-         * sent at `sent_at` -- which is how far back it can vouch for
-         * this peer still following us. Recorded before the handlers,
-         * which may step us down and clear everything. */
-        p->ack_covers = p->sent_at;
+        /* Whatever this answer turns out to say, it vouches for this peer
+         * still following us when that request went out. Recorded before
+         * the handlers, which may step us down and clear everything. */
+        p->answered = corr;
         /* Which kind of reply this is cannot be read off the correlation
          * id -- the peer's own state is what says so. Reading an
          * install's answer as an AppendEntries' would advance a match
@@ -2845,6 +3019,7 @@ int rn_read_barrier(raft_node *n, uint64_t *token, uint64_t *read_index) {
     n->reads[slot].state = 0;
     n->reads[slot].token = ++n->read_seq;
     n->reads[slot].started = n->now;
+    n->reads[slot].after = n->next_corr;
     *token = n->reads[slot].token;
     /*
      * The commit index AS OF NOW. Everything committed before this

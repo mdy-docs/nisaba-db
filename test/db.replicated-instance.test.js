@@ -247,6 +247,25 @@ describe('replicated instance: the instance-wide install', () => {
     for (const m of cluster.values()) await m.inst.close();
   });
 
+  it('a member whose log was compacted past the membership still knows it', async () => {
+    const sim = new Sim(97);
+    const net = new MemoryNetwork(sim);
+    const cluster = await makeCluster(3, sim, net);
+    const leader = leaderOf(cluster);
+    await settle(sim, cluster,
+      (await (await leader.inst.db('keep')).collection('a')).insertOne({ _id: oid(1) }));
+    const snap = await leader.inst.snapshot();
+    expect(snap.config.members.map((m) => m.id)).toEqual([1, 2, 3]);
+
+    // Restarted knowing only itself, as a founder others joined is.
+    net.unregister(leader.id);
+    await leader.inst.close();
+    const again = await bootMember(leader.id, [leader.id], sim, net, leader.provider);
+    expect(again.node.members).toEqual([1, 2, 3]);
+    cluster.set(leader.id, again);
+    for (const m of cluster.values()) await m.inst.close();
+  });
+
   it('an install onto a stale disk removes a database the generation does not hold', async () => {
     const sim = new Sim(94);
     const net = new MemoryNetwork(sim);

@@ -149,22 +149,35 @@ writes, compaction, membership changes. `--sim-seed N` replays one seed with
 a trace. The host's half (`server/replica.c`) is restated in the simulator,
 not run, so a rule changed there has to be changed in both.
 
-It found eleven problems, listed in its `KNOWN` table and NOT FIXED YET. Each
-is worked around in the simulator so that it does not hide the next;
-`--sim-strict` leaves them live. The first two were also reproduced on the
-real server: a restart that forgets a membership change its log was compacted
-past, which can split a cluster, and a restarted single voter that never
-speaks to its learner.
+It found these, all fixed. The first two were also reproduced on the real
+server, and `test/db.membership.test.js` holds them there.
 
-Three of them (a restart adopting a change that never committed, a promoted
-member refusing its vote, a survivor stranded by the leader's removal) come
-from one choice: membership takes effect at APPLY. Fix them together. The
-restart scan's latest-in-log rule causes the first and heals the third, so
-changing that rule alone trades one for the other.
+- A restart forgot a membership change its log was compacted past, and could
+  split a cluster. Manifests now record the member set (`config.members`).
+- A restarted single voter never spoke to its learner.
+- Replacing a log (compaction, install, a boot finishing either) could lose
+  acknowledged entries or the vote, or keep a log the snapshot disagreed
+  with. All of them go through `rn_rebase_log`, one synced commit.
+- An empty file in an install was never synced, and a first log torn by a
+  power cut never opened again.
+- A leader deposed while a read was parked answered it anyway; and a leader
+  that stalled could prove a read with an answer from before the stall.
+- A restart adopted a membership change that had not committed; a member
+  refused a vote because its own, older, list did not name it; and a leader
+  removed from a group of two could strand the other.
+
+Not covered: a member whose disk is emptied, damage to bytes already synced,
+disk errors that do not end the process, and the server code the simulator
+restates.
+
+A snapshot written before `config.members` existed says nothing about the
+members. A member restarted onto one goes by its `--peer` list if its log has
+no CONFIG entry either, and says so on stderr: pass `--peer` for that restart.
+Its next snapshot records the set.
 
 ## Standing debt
 
-None beyond the simulator's findings above. The last one is paid:
+None. The last one is paid:
 
 **`dropDatabase` is replicated now.** It used to be answered outright by
 whichever member took it, so on a leader it removed a directory the

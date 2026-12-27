@@ -195,7 +195,7 @@ export class ReplicatedDb extends WalDb {
   async snapshot() {
     this._requireStore('snapshot');
     return this._serialize(() => this._raft.runExclusive(async () => {
-      const info = await this._snapshotLocked(this._raft.lastApplied);
+      const info = await this._snapshotLocked(this._raft.lastApplied, this._raft.memberInfo);
       this._raft.log = this._log; // _snapshotLocked swapped it
       // A new generation is a new set of filenames, and a leader streams
       // chunks from them inside a synchronous tick — so they have to be

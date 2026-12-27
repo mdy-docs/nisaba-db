@@ -159,7 +159,7 @@ export class ReplicatedInstance extends WalInstance {
   async snapshot() {
     this._requireStore('snapshot');
     return this._serialize(() => this._raft.runExclusive(async () => {
-      const info = await this._snapshotLocked(this._raft.lastApplied);
+      const info = await this._snapshotLocked(this._raft.lastApplied, this._raft.memberInfo);
       this._raft.log = this._log; // _snapshotLocked swapped it
       await this._raft.refreshSnapshotFiles();
       return info;

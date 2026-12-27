@@ -3,7 +3,6 @@
  *
  *     ./build/build-native.sh --sim [count] [first-seed]
  *     ./build/build-native.sh --sim-seed <seed>      replay one, with a trace
- *     ./build/build-native.sh --sim-strict ...       and with KNOWN bugs live
  *
  * main.c's Raft tests each play out ONE schedule somebody thought of. This
  * plays schedules nobody thought of: a seed picks a cluster, a set of
@@ -60,47 +59,6 @@
 #define WAL_NAME  "wal.bj"
 #define LIVE_NAME "live.bj"
 #define AUX_NAME  "aux.bj"      /* always empty: a file with no chunks */
-
-/* ---- known bugs --------------------------------------------------------- */
-
-/*
- * Bugs this simulator found that are not fixed yet. Each has a way round it
- * here, so that it does not hide the next one, and every run says which are
- * in force. --strict turns the ways round off, which is how to watch one
- * happen -- and how to know it is fixed: then delete its line, and make the
- * way round the only way host_* works, as the server's then will be.
- */
-enum {
-    KNOWN_MEMBERS = 1, KNOWN_OUTBOX = 2, KNOWN_LATE_ADOPT = 4, KNOWN_TORN_BIRTH = 8,
-    KNOWN_STALE_LOG = 16, KNOWN_EARLY_CONFIG = 32, KNOWN_EMPTY_FILE = 64,
-    KNOWN_HALF_LOG = 128, KNOWN_MUTE_VOTER = 256, KNOWN_LATE_READ = 512,
-    KNOWN_LAST_WORD = 1024
-};
-static const struct { unsigned bit; const char *what; } KNOWN[] = {
-    { KNOWN_MEMBERS, "a restart forgets a membership change its log was compacted past"
-                     " (replica.c adopt_from_log)" },
-    { KNOWN_OUTBOX, "a restarted single voter never speaks to its learners"
-                    " (replica.c replica_open clears the outbox)" },
-    { KNOWN_LATE_ADOPT, "entries acknowledged between an install and its adoption are lost"
-                        " (raft_node.c rn_adopt)" },
-    { KNOWN_TORN_BIRTH, "power lost during a first boot can leave a log that never opens"
-                        " (replica.c open_best_log)" },
-    { KNOWN_STALE_LOG, "a crash during an install can pair its snapshot with a log that"
-                       " disagrees with it (replica.c restore_if_unusable)" },
-    { KNOWN_EARLY_CONFIG, "a restart adopts a membership change that never committed, and"
-                          " keeps it (replica.c adopt_from_log)" },
-    { KNOWN_EMPTY_FILE, "an empty file in an install is never synced, and losing it voids"
-                        " the snapshot (raft_node.c create_staged)" },
-    { KNOWN_HALF_LOG, "a crash while a new log is written leaves one that opens without its"
-                      " entries or its vote (replica.c compact_log_into, raft_node.c rn_adopt)" },
-    { KNOWN_MUTE_VOTER, "a member not a voter by its own, older, list refuses the vote its"
-                        " cluster needs (raft_core.c raft_decide_vote, self_is_voter)" },
-    { KNOWN_LATE_READ, "a read parked by a new leader is answered after it was deposed"
-                       " (replica.c, the wait_floor sweep)" },
-    { KNOWN_LAST_WORD, "a leader removed from a group of two voters strands the other if its"
-                       " last message is lost (docs/clustering.md, Removing the leader)" },
-};
-static unsigned avoid = ~0u;
 
 /* ---- randomness --------------------------------------------------------- */
 
@@ -267,7 +225,7 @@ static int32_t ns_open(void *ctx, const char *name, uint32_t len, uint32_t flags
         f = (sfile *)calloc(1, sizeof *f);
         if (!f) die_oom();
         f->disk = d;
-        f->durable = (avoid & KNOWN_EMPTY_FILE) != 0;
+        f->durable = 0;
         memcpy(f->name, name, len);
         d->files[d->n++] = f;
     }
@@ -767,13 +725,11 @@ static int host_snapshot(world *w, node *nd) {
     }
     bj_end_array(files);
     bj_end_array(cfg);
-    if (avoid & KNOWN_MEMBERS) {
-        uint64_t ms, vs;
-        bj_put_key(cfg, (const uint8_t *)"members", 7);
-        bj_begin_array(cfg);
-        adopted_set(nd, &ms, &vs, 0, cfg);
-        bj_end_array(cfg);
-    }
+    uint64_t ms, vs;
+    bj_put_key(cfg, (const uint8_t *)"members", 7);
+    bj_begin_array(cfg);
+    adopted_set(nd, &ms, &vs, 0, cfg);
+    bj_end_array(cfg);
     bj_end_object(cfg);
     take_built(files, &fbuf);
     take_built(cfg, &cbuf);
@@ -790,21 +746,7 @@ static int host_snapshot(world *w, node *nd) {
     if (!e) e = sst_log_name(nd->store, gen, &name);
     if (!e) e = ns_open(&nd->disk, (const char *)name.data, (uint32_t)name.len,
                         BJ_NS_CREATE | BJ_NS_TRUNC, &io);
-    /* One commit for the whole file: half of it does not open. */
-    int whole = (avoid & KNOWN_HALF_LOG) != 0;
-    if (!e && whole) e = elog_compact(lg, &io, at, term);
-    if (!e && whole) e = io.sync(io.ctx);
-    if (!e && !(fresh = whole ? elog_open(&io) : elog_create_at(&io, at, term))) e = BJ_ERR_OOM;
-    if (!e && !whole && elog_current_term(lg))
-        e = elog_set_hard_state(fresh, elog_current_term(lg), elog_voted_for(lg));
-    for (uint64_t i = at + 1; !e && !whole && i <= elog_last_index(lg); i++) {
-        uint64_t t, got; int type; const uint8_t *p; size_t n;
-        e = elog_get(lg, i, &t, &type, &p, &n);
-        if (!e) e = elog_append(fresh, t, type, p, (uint32_t)n, &got);
-    }
-    uint64_t commit = elog_commit_index(lg);
-    if (!e && !whole && commit > at) e = elog_set_commit_index(fresh, commit);
-    if (!e && !whole) e = elog_sync(fresh);
+    if (!e) e = rn_rebase_log(lg, &io, at, term, &fresh);
     if (!e) {
         elog *old = NULL;
         rn_swap_log(nd->n, fresh, &io, &old);
@@ -910,7 +852,7 @@ static void host_reads(world *w, node *nd) {
     for (size_t i = 0; i < sizeof nd->reads / sizeof nd->reads[0]; i++) {
         readq *q = &nd->reads[i];
         if (!q->token) continue;
-        if (!q->done && (avoid & KNOWN_LATE_READ) &&
+        if (!q->done &&
             (rn_role(nd->n) != RAFT_LEADER || nd->floor != q->floor)) {
             rn_read_release(nd->n, q->token);       /* refused: ask the leader */
             memset(q, 0, sizeof *q);
@@ -1084,39 +1026,8 @@ static int boot_log(node *nd) {
     if (nd->lent) return BJ_OK;
     int e = ns_open(&nd->disk, WAL_NAME, sizeof WAL_NAME - 1, BJ_NS_CREATE, &io);
     if (e) return e;
-    nd->lent = io.size(io.ctx) ? elog_open(&io) : elog_create(&io);
-    /* Never synced, so never promised anything: safe to begin again. */
-    if (!nd->lent && (avoid & KNOWN_TORN_BIRTH) && !((sfile *)io.ctx)->synced &&
-        !sf_truncate(io.ctx, 0)) nd->lent = elog_create(&io);
+    nd->lent = rn_first_log(&io);
     return nd->lent ? BJ_OK : BJ_ERR_STATE;
-}
-
-/* A log is deleted only once its successor is durable, so the newest term
- * and vote in ANY log still here is this member's word, whichever log won. */
-static int boot_promises(node *nd) {
-    dbuf names = {0};
-    uint64_t term = elog_current_term(nd->lent), vote = elog_voted_for(nd->lent);
-    disk_list(&nd->disk, &names);
-    for (size_t at = 0; at < names.len; at += strlen((const char *)names.data + at) + 1) {
-        const char *nm = (const char *)names.data + at;
-        sfile *f = disk_find(&nd->disk, nm, strlen(nm));
-        if (strcmp(nm, WAL_NAME) && strncmp(nm, "snap-log-", 9)) continue;
-        /* Read off a copy: opening one repairs its tail in place. */
-        sdisk side = { NULL, 0, 0, -1, 0 };
-        bj_io io;
-        if (!f->seen.len || ns_open(&side, "log", 3, BJ_NS_CREATE, &io)) continue;
-        io.write(io.ctx, 0, f->seen.data, (uint32_t)f->seen.len);
-        elog *lg = elog_open(&io);
-        if (lg && (elog_current_term(lg) > term || (elog_current_term(lg) == term && !vote))) {
-            term = elog_current_term(lg);
-            vote = elog_voted_for(lg);
-        }
-        elog_free(lg);
-        disk_free(&side);
-    }
-    dbuf_free(&names);
-    if (term == elog_current_term(nd->lent) && vote == elog_voted_for(nd->lent)) return BJ_OK;
-    return elog_set_hard_state(nd->lent, term, vote);
 }
 
 static int copy_named(node *nd, const char *from, size_t flen, const char *to, size_t tlen) {
@@ -1151,24 +1062,15 @@ static int boot_restore(world *w, node *nd) {
         e = sst_data_name(nd->store, gen, role, 2, &name);
         if (!e) e = copy_named(nd, (const char *)name.data, name.len, LIVE[i], strlen(LIVE[i]));
     }
-    /* An entry of another term AT the boundary: everything from there on
-     * was never committed, and the snapshot says so. */
-    uint64_t have = 0;
-    int differs = (avoid & KNOWN_STALE_LOG) && !elog_term_at(nd->lent, at, &have) && have != term;
-    if (!e && (elog_last_index(nd->lent) < at || differs)) {
+    if (!e && unfinished) {
         bj_io io;
+        elog *fresh = NULL;
         name.len = 0;
         e = sst_log_name(nd->store, gen, &name);
         if (!e) e = ns_open(&nd->disk, (const char *)name.data, (uint32_t)name.len,
                             BJ_NS_CREATE | BJ_NS_TRUNC, &io);
-        elog *fresh = e ? NULL : elog_create_at(&io, at, term);
-        if (!e && !fresh) e = BJ_ERR_OOM;
-        uint64_t hard = elog_current_term(nd->lent), voted = elog_voted_for(nd->lent);
-        if (hard < term) { hard = term; voted = 0; }
-        if (!e && hard) e = elog_set_hard_state(fresh, hard, voted);
-        if (!e) e = elog_sync(fresh);
+        if (!e) e = rn_rebase_log(nd->lent, &io, at, term, &fresh);
         if (!e) { elog_free(nd->lent); nd->lent = fresh; }
-        else elog_free(fresh);
     }
     dbuf_free(&name);
     return e;
@@ -1183,11 +1085,11 @@ static void boot(world *w, node *nd) {
     boot_store(nd);
     int e = boot_log(nd);
     if (!e) e = boot_restore(w, nd);
-    if (!e && (avoid & KNOWN_HALF_LOG)) e = boot_promises(nd);
     if (!e) {
         dbuf sweep = {0};
         if (!sst_sweep_plan(nd->store, &sweep)) remove_list(nd, &sweep);
         dbuf_free(&sweep);
+        if (sst_has_latest(nd->store)) prune_logs(nd, sst_latest_gen(nd->store));
         nd->n = rn_new((uint64_t)nd->id, nd->lent);
         if (!nd->n) die_oom();
         rn_set_ns(nd->n, &nd->ns);
@@ -1204,7 +1106,7 @@ static void boot(world *w, node *nd) {
         if (elog_commit_index(nd->lent) > sure) sure = elog_commit_index(nd->lent);
         dbuf latest = {0};
         int has = 0;
-        if (avoid & KNOWN_MEMBERS) e = sst_latest(nd->store, &latest, &has);
+        e = sst_latest(nd->store, &latest, &has);
         if (!e && has) {
             size_t cn, mn;
             const uint8_t *cfg = field(latest.data, latest.len, "config", &cn);
@@ -1213,7 +1115,8 @@ static void boot(world *w, node *nd) {
             if (ms) e = rn_set_members(nd->n, ms, (uint32_t)mn);
             nd->config_index = covers;
         }
-        dbuf_free(&latest); int type; const uint8_t *p; size_t n;
+        dbuf_free(&latest);
+        int type; const uint8_t *p; size_t n;
         for (uint64_t i = elog_base_index(nd->lent) + 1; !e && i <= elog_last_index(nd->lent); i++) {
             e = elog_get(nd->lent, i, &term, &type, &p, &n);
             if (e || type != EL_CONFIG || i <= covers) continue;
@@ -1223,7 +1126,7 @@ static void boot(world *w, node *nd) {
              * then, as it does on a member that never restarted. */
             if (newest) found = newest;
             newest = i;
-            if (!(avoid & KNOWN_EARLY_CONFIG) || i <= sure) found = i;
+            if (i <= sure) found = i;
         }
         if (!e && found) {
             dbuf held = {0};
@@ -1250,6 +1153,7 @@ static void boot(world *w, node *nd) {
     nd->floor = 0;
     uint64_t commit = elog_commit_index(nd->lent);
     rn_seed_commit(nd->n, nd->applied > commit ? nd->applied : commit);
+    rn_applied(nd->n, nd->applied);
     nd->seen_commit = 0;
     nd->clock_off = rng_in(&w->r, 0, 1000000);
     nd->clock_rate = 1.0 + (rng_01(&w->r) * 2 - 1) * w->p.drift;
@@ -1260,7 +1164,6 @@ static void boot(world *w, node *nd) {
     rn_start(nd->n, node_now(w, nd), draw(w));
     if (rn_quorum(nd->n) == 1) {
         rn_campaign(nd->n, draw(w));
-        if (!(avoid & KNOWN_OUTBOX)) rn_out_clear(nd->n);
         rn_effects_clear(nd->n);
     }
     flush(w, nd, 0);
@@ -1335,41 +1238,6 @@ static void host_pass(world *w, node *nd) {
     }
 }
 
-/*
- * A vote is the candidate's to count: whether this member is a voter is
- * for the CANDIDATE's list to say, since this one's may be older (Ongaro,
- * section 4.2.2). The node asks its own, so for the length of one request
- * it is given a list with itself in it.
- */
-static int host_vote(world *w, node *nd, event *m) {
-    uint64_t ms, vs;
-    if (adopted_set(nd, &ms, &vs, 0, NULL)) return RAFT_ERR_MEMBER;
-    int lend = (avoid & KNOWN_MUTE_VOTER) && !(vs >> nd->id & 1) && rn_role(nd->n) == RAFT_FOLLOWER;
-    dbuf mine = {0}, lent = {0};
-    int e = 0;
-    if (lend) {
-        uint32_t alen = 0; size_t n = 0;
-        const uint8_t *a = rn_adopted(nd->n, &alen);
-        const uint8_t *set = field(a, alen, "members", &n);
-        put(&mine, set, n);
-        bj_builder *b = bj_builder_new();
-        bj_begin_array(b);
-        walk_members(mine.data, mine.len, &ms, &vs, (uint64_t)nd->id, b);
-        if (!(ms >> nd->id & 1)) put_record(b, nd->id);
-        bj_end_array(b);
-        take_built(b, &lent);
-        e = rn_set_members(nd->n, lent.data, (uint32_t)lent.len);
-    }
-    if (!e) e = rn_handle(nd->n, m->corr, m->bytes.data, (uint32_t)m->bytes.len, draw(w));
-    if (lend) {
-        int back = rn_set_members(nd->n, mine.data, (uint32_t)mine.len);
-        if (!e) e = back;
-    }
-    dbuf_free(&mine);
-    dbuf_free(&lent);
-    return e;
-}
-
 /* ---- what happens ------------------------------------------------------- */
 
 static void on_message(world *w, event *m) {
@@ -1396,16 +1264,12 @@ static void on_message(world *w, event *m) {
         if (!answered(nd, m->corr)) return;
         rn_on_reply(nd->n, m->corr, m->bytes.data, (uint32_t)m->bytes.len, draw(w));
     } else {
-        int kind = -1;
-        int vote = !rmsg_kind(m->bytes.data, (uint32_t)m->bytes.len, &kind) &&
-                   kind == RAFT_MSG_REQUEST_VOTE;
-        halted(w, nd, "handling a message", vote ? host_vote(w, nd, m) :
+        halted(w, nd, "handling a message",
                rn_handle(nd->n, m->corr, m->bytes.data, (uint32_t)m->bytes.len, draw(w)));
     }
     flush(w, nd, m->epoch);
     /* The loop often goes round between two messages, and often does not. */
-    if (nd->up && (rng_hit(&w->r, 0.5) ||
-                   ((avoid & KNOWN_LATE_ADOPT) && rn_adopt_pending(nd->n)))) host_pass(w, nd);
+    if (nd->up && rng_hit(&w->r, 0.5)) host_pass(w, nd);
 }
 
 static node *any_leader(world *w) {
@@ -1489,8 +1353,7 @@ static void on_admin(world *w) {
     } else if (w->p.churn) {
         uint64_t ms, vs;
         int id = (int)rng_in(&w->r, 1, MAX_NODES);
-        if (!adopted_set(nd, &ms, &vs, 0, NULL) && (ms >> id & 1) && bits(vs & ~(1ULL << id)) >= 1 &&
-            !((avoid & KNOWN_LAST_WORD) && id == nd->id && bits(vs) == 2)) {
+        if (!adopted_set(nd, &ms, &vs, 0, NULL) && (ms >> id & 1) && bits(vs & ~(1ULL << id)) >= 1) {
             if (rmsg_build_leave((uint64_t)id, &msg)) die_oom();
             say(w, "an administrator asks %d to remove %d", nd->id, id);
         }
@@ -1523,9 +1386,16 @@ static void on_chaos(world *w) {
         if (a != b) w->cut[a][b] = 1;
         push(w, EV_HEAL_LINKS, rng_in(&w->r, 100, 2000));
     }
-    /* Removed, and somebody finally switches it off. */
-    if (nd->up && w->nlog > 1 && w->members_mask && !(w->members_mask >> nd->id & 1) &&
-        nd->applied + 1 == w->nlog && rng_hit(&w->r, 0.3)) {
+    /* Removed, and somebody finally switches it off -- once a leader that
+     * stays has said the removal is done, and not before. */
+    int told = 0;
+    for (int i = 1; i <= MAX_NODES; i++) {
+        uint64_t ms, vs;
+        node *o = &w->node[i];
+        if (o != nd && o->up && rn_role(o->n) == RAFT_LEADER && (w->members_mask >> i & 1) &&
+            !adopted_set(o, &ms, &vs, 0, NULL) && !(ms >> nd->id & 1)) told = 1;
+    }
+    if (nd->up && told && !(w->members_mask >> nd->id & 1) && rng_hit(&w->r, 0.3)) {
         say(w, "member %d is switched off", nd->id);
         node_down(nd);
         nd->gone = 1;
@@ -1735,9 +1605,6 @@ static void run_seed(uint64_t seed, int trace, world *w) {
 int main(int argc, char **argv) {
     static world w;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc > 1 && !strcmp(argv[1], "--strict")) { avoid = 0; argv++; argc--; }
-    for (size_t i = 0; avoid && i < sizeof KNOWN / sizeof KNOWN[0]; i++)
-        printf("known, and worked around: %s\n", KNOWN[i].what);
     if (argc > 2 && !strcmp(argv[1], "--seed")) {
         run_seed(strtoull(argv[2], NULL, 10), 1, &w);
         printf(w.fail[0] ? "FAILED: %s\n" : "passed%s\n", w.fail);

@@ -13092,6 +13092,103 @@ static void net_compact(net *w, int i) {
     dbuf_free(&name); dbuf_free(&manifest); dbuf_free(&sweep);
 }
 
+/* Entry i holds the single byte i. Terms: 1 up to `split`, then 2. */
+static elog *counted_log(memfs *fs, const char *name, uint64_t last, uint64_t split) {
+    bj_io io;
+    if (memfs_open(fs, name, &io)) return NULL;
+    elog *lg = elog_create(&io);
+    if (!lg || elog_set_hard_state(lg, 2, 3)) return NULL;
+    for (uint64_t i = 1; i <= last; i++) {
+        uint8_t byte = (uint8_t)i;
+        uint64_t at = 0;
+        if (elog_append(lg, i <= split ? 1 : 2, EL_NORMAL, &byte, 1, &at)) return NULL;
+    }
+    return elog_sync(lg) ? NULL : lg;
+}
+
+TEST(a_rebased_log_keeps_what_was_promised_or_does_not_open) {
+    memfs *fs = memfs_new();
+    elog *from = counted_log(fs, "from", 10, 6), *fresh = NULL;
+    CHECK_FATAL(from != NULL);
+    bj_io io;
+
+    /* The snapshot agrees with entry 6: 7..10 may have been acknowledged,
+     * so they are carried, and so is the vote. */
+    CHECK_OK(memfs_open(fs, "agrees", &io));
+    CHECK_OK(rn_rebase_log(from, &io, 6, 1, &fresh));
+    CHECK_FATAL(fresh != NULL);
+    CHECK_I64((long long)elog_base_index(fresh), 6);
+    CHECK_I64((long long)elog_last_index(fresh), 10);
+    CHECK_I64((long long)elog_current_term(fresh), 2);
+    CHECK_I64((long long)elog_voted_for(fresh), 3);
+    elog_free(fresh);
+
+    /* Cut anywhere, it is a file that does not open -- never one that opens
+     * and has forgotten something. */
+    uint64_t whole = io.size(io.ctx);
+    uint8_t *bytes = (uint8_t *)malloc((size_t)whole);
+    CHECK_FATAL(bytes != NULL);
+    CHECK_I64((long long)io.read(io.ctx, 0, bytes, (uint32_t)whole), (long long)whole);
+    for (uint64_t cut = 1; cut < whole; cut++) {
+        bj_io part;
+        CHECK_OK(memfs_remove(fs, "cut"));
+        CHECK_OK(memfs_open(fs, "cut", &part));
+        CHECK_OK(part.write(part.ctx, 0, bytes, (uint32_t)cut));
+        elog *lg = elog_open(&part);
+        CHECK(lg == NULL);
+        elog_free(lg);
+    }
+    free(bytes);
+
+    /* It disagrees about entry 6: nothing above that was ever committed. A
+     * newer term comes with the snapshot, and the old term's vote goes. */
+    CHECK_OK(memfs_open(fs, "disagrees", &io));
+    CHECK_OK(rn_rebase_log(from, &io, 6, 4, &fresh));
+    CHECK_FATAL(fresh != NULL);
+    CHECK_I64((long long)elog_last_index(fresh), 6);
+    CHECK_I64((long long)elog_last_term(fresh), 4);
+    CHECK_I64((long long)elog_current_term(fresh), 4);
+    CHECK_I64((long long)elog_voted_for(fresh), 0);
+    elog_free(fresh);
+
+    /* It is past the end, in a term already voted in: the vote stays. */
+    CHECK_OK(memfs_open(fs, "ahead", &io));
+    CHECK_OK(rn_rebase_log(from, &io, 50, 2, &fresh));
+    CHECK_FATAL(fresh != NULL);
+    CHECK_I64((long long)elog_last_index(fresh), 50);
+    CHECK_I64((long long)elog_voted_for(fresh), 3);
+    elog_free(fresh);
+    elog_free(from);
+    memfs_free(fs);
+}
+
+TEST(a_first_log_torn_at_birth_is_begun_again) {
+    memfs *fs = memfs_new();
+    bj_io io, torn;
+    CHECK_OK(memfs_open(fs, "new", &io));
+    elog *lg = rn_first_log(&io);
+    CHECK_FATAL(lg != NULL);
+    uint8_t bytes[1024];
+    int64_t len = io.read(io.ctx, 0, bytes, sizeof bytes);
+    CHECK(len > 10 && len < (int64_t)sizeof bytes);
+
+    CHECK_OK(memfs_open(fs, "torn", &torn));
+    CHECK_OK(torn.write(torn.ctx, 0, bytes, 10));
+    elog *again = rn_first_log(&torn);
+    CHECK(again != NULL);
+    elog_free(again);
+
+    /* One that has gone on to promise something is damage, not a birth. */
+    CHECK_OK(elog_set_hard_state(lg, 5, 2));
+    uint8_t zero[10] = {0};
+    CHECK_OK(io.write(io.ctx, 0, zero, sizeof zero));
+    elog_free(lg);
+    lg = rn_first_log(&io);
+    CHECK(lg == NULL);
+    elog_free(lg);
+    memfs_free(fs);
+}
+
 TEST(a_late_install_cannot_take_back_what_a_member_acknowledged) {
     /*
      * An install the leader gave up on is still in the network. Its
@@ -13173,6 +13270,104 @@ TEST(a_member_that_compacted_past_the_probe_is_met_where_it_is) {
 
     net_put(&w, 1, "after");                       /* and it follows on */
     CHECK_I64(rn_match(w.m[1].node, 2), 21);
+    net_close(&w);
+}
+
+/* The member set { 2 } alone. */
+static void net_only_two(dbuf *out) {
+    bj_builder *b = bj_builder_new();
+    bj_begin_array(b);
+    bj_begin_object(b);
+    bj_put_key(b, (const uint8_t *)"id", 2);
+    bj_put_int(b, 2);
+    bj_end_object(b);
+    bj_end_array(b);
+    size_t len; const uint8_t *d = bj_builder_data(b, &len);
+    CHECK_OK(dbuf_put(out, d, len));
+    bj_builder_free(b);
+}
+
+TEST(the_last_voter_does_not_need_to_be_told_it_is) {
+    /*
+     * A leader of two removes itself and is gone before it can say that the
+     * change committed. The survivor holds the entry and so did the leader,
+     * which is everybody: that is the commit. It used to go on needing the
+     * vote of a member that no longer existed.
+     */
+    net w;
+    CHECK_FATAL(net_open(&w, 2) == 0);
+    net_run(&w, 400);
+    CHECK_FATAL(rn_role(w.m[1].node) == RAFT_LEADER);
+    dbuf two = {0};
+    net_only_two(&two);
+    uint64_t at = 0;
+    w.mute[2][1] = 1;
+    CHECK_OK(rn_change_membership(w.m[1].node, two.data, (uint32_t)two.len, &at));
+    net_pump(&w);
+    CHECK(rn_commit_index(w.m[1].node) < at);
+    /* Durable: a restart has to find it as well. */
+    CHECK_I64((long long)elog_commit_index(net_log(&w, 2)), (long long)at);
+    w.down[1] = 1;
+    net_run(&w, 1000);
+    CHECK_I64(rn_role(w.m[2].node), RAFT_LEADER);
+    CHECK_I64(rn_quorum(w.m[2].node), 1);
+    dbuf_free(&two);
+    net_close(&w);
+}
+
+TEST(a_vote_is_the_candidates_to_count) {
+    /* 2 is a voter by 1's list and has not heard so by its own. Refusing
+     * leaves a cluster nobody can lead, so nobody can ever tell it. */
+    net w;
+    CHECK_FATAL(net_open(&w, 2) == 0);
+    dbuf one = {0};
+    net_members(1, &one);
+    CHECK_OK(rn_set_members(w.m[2].node, one.data, (uint32_t)one.len));
+    net_run(&w, 1000);
+    CHECK_I64(rn_role(w.m[1].node), RAFT_LEADER);
+    CHECK_I64(rn_quorum(w.m[1].node), 2);
+    dbuf_free(&one);
+    net_close(&w);
+}
+
+TEST(a_read_is_not_proved_by_an_answer_to_an_older_question) {
+    /*
+     * Heartbeats go out; the process stalls; it wakes, and is asked for a
+     * read before its clock moves. The answers to those heartbeats say who
+     * led before the stall, and used to confirm the read all the same.
+     */
+    net w;
+    CHECK_FATAL(net_open(&w, 3) == 0);
+    net_run(&w, 400);
+    raft_node *n = w.m[1].node;
+    CHECK_FATAL(rn_role(n) == RAFT_LEADER);
+    w.now += 60;
+    CHECK_OK(rn_tick(n, w.now, 0.5));
+    uint32_t sent = rn_out_count(n);
+    CHECK_FATAL(sent == 2);
+    uint64_t corr[2];
+    dbuf answer[2] = {{0}, {0}};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t len = 0;
+        const uint8_t *b = rn_out_bytes(n, i, &len);
+        raft_node *to = w.m[rn_out_peer(n, i)].node;
+        corr[i] = rn_out_corr(n, i);
+        CHECK_OK(rn_handle(to, corr[i], b, len, 0.5));
+        b = rn_out_bytes(to, 0, &len);
+        CHECK_OK(dbuf_put(&answer[i], b, len));
+        rn_out_clear(to);
+    }
+    rn_out_clear(n);
+
+    uint64_t token = 0, index = 0;
+    CHECK_OK(rn_read_barrier(n, &token, &index));
+    for (int i = 0; i < 2; i++)
+        CHECK_OK(rn_on_reply(n, corr[i], answer[i].data, (uint32_t)answer[i].len, 0.5));
+    CHECK_I64(rn_read_state(n, token), 0);
+    net_pump(&w);                       /* and the round it asked for does */
+    CHECK_I64(rn_read_state(n, token), 1);
+    rn_read_release(n, token);
+    dbuf_free(&answer[0]); dbuf_free(&answer[1]);
     net_close(&w);
 }
 
@@ -13266,6 +13461,11 @@ int main(void) {
     RUN(an_entry_overwritten_at_your_index_is_not_your_entry);
     RUN(an_install_crosses_two_c_nodes_and_nothing_else);
     RUN(a_late_install_cannot_take_back_what_a_member_acknowledged);
+    RUN(a_rebased_log_keeps_what_was_promised_or_does_not_open);
+    RUN(the_last_voter_does_not_need_to_be_told_it_is);
+    RUN(a_vote_is_the_candidates_to_count);
+    RUN(a_read_is_not_proved_by_an_answer_to_an_older_question);
+    RUN(a_first_log_torn_at_birth_is_begun_again);
     RUN(a_member_that_compacted_past_the_probe_is_met_where_it_is);
     RUN(a_new_leader_finishes_an_inherited_change_before_starting_another);
     RUN(a_staged_install_adopts_nothing_unless_every_byte_checks_out);

@@ -98,6 +98,7 @@
  * truncation-proof simplicity; single-server changes stay safe because
  * a change commits under the OLD quorum and the next one can't start
  * until it has. On restart the log is scanned for the last CONFIG entry
+ * known to have committed, over the set the snapshot below it recorded
  * (static `peers` is only the bootstrap default); a snapshot install
  * adopts the leader's members from the manifest. A node that applies
  * its own removal steps down and stops campaigning — the host closes
@@ -450,23 +451,40 @@ export class RaftNode {
     // floor. C starts at zero and would otherwise wait for a heartbeat
     // before replaying a prefix it already holds.
     this._core.seedCommit(Math.max(0, this._log.commitIndex, this.lastApplied));
-    // Recover membership: the last CONFIG entry in the log wins over the
-    // static bootstrap `peers` (the paper's latest-in-log rule at
-    // restart; a state machine's appliedIndex may sit past CONFIG
-    // entries it never recorded, so the apply pump alone can't be relied
-    // on to re-adopt them, and a committed-but-unadvertised entry — the
-    // advisory commit index lags — must not be missed either).
+    this._core.applied(this.lastApplied);
+    // Recover membership: the log's CONFIG entries win over the static
+    // bootstrap `peers`, and the scan has to find them, because the state
+    // machine's appliedIndex may sit past entries the apply pump will then
+    // never replay. The newest counts only if it is known to have committed:
+    // one adopted on sight would stay adopted after a new leader overwrote
+    // it. Those before it did commit, since changes serialize; and the pump
+    // adopts the newest when it does.
+    //
+    // Under it, the set the snapshot recorded: it stands in for every
+    // CONFIG entry compacted away, which the scan can no longer find.
+    const latest = this._files?.store?.latest;
+    if (latest?.config?.members) {
+      this._setMembers(latest.config.members);
+      this._configIndex = latest.lastIncludedIndex;
+    }
+    const sure = Math.max(this._log.commitIndex, this.lastApplied);
+    let found = null;
+    let newest = null;
     let scan = this._log.baseIndex + 1;
     while (scan <= this._log.lastIndex) {
       const batch = this._log.getBatch(scan, this.maxBatchBytes);
       if (batch.length === 0) break;
       for (const e of batch) {
-        if (e.type === ENTRYLOG_TYPE.CONFIG) {
-          this._setMembers(decode(e.payload).members);
-          this._configIndex = e.index;
-        }
+        if (e.type !== ENTRYLOG_TYPE.CONFIG) continue;
+        const config = { members: decode(e.payload).members, index: e.index };
+        found = e.index <= sure ? config : newest ?? found;
+        newest = config;
       }
       scan = batch[batch.length - 1].index + 1;
+    }
+    if (found) {
+      this._setMembers(found.members);
+      this._configIndex = found.index;
     }
     // Before the first tick, because the first tick can be the one that
     // finds a peer below this node's log base and starts streaming.
@@ -939,6 +957,13 @@ export class RaftNode {
   }
 
   async _adoptInstall(boundary) {
+    if (!this._core.adoptPending) {
+      // The log caught up with the boundary while this waited its turn:
+      // there is nothing to move to, only a newer generation to serve.
+      await this.refreshSnapshotFiles();
+      this._emit('install', { phase: 'finished', lastIncludedIndex: boundary });
+      return;
+    }
     const names = this._core.adoptPlan();
     // Planned last because it is REBASED last (raft_node.h): until that
     // line the node still describes the state it had.

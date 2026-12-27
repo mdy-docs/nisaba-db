@@ -214,6 +214,44 @@ describe('WAL instance: one log, many databases', () => {
     await inst.close();
   });
 
+  it('finishes a restore that was interrupted, whichever database it had reached', async () => {
+    const provider = new MemoryStorageProvider();
+    let inst = await connectWalInstance(provider);
+    const add = async (name, n) => {
+      const c = await (await inst.db(name)).collection('c');
+      for (let i = 0; i < n; i++) await c.insertOne({ n: i });
+    };
+    // `first` is created first, so copied back first; and written last, so
+    // its record alone puts the floor at the base.
+    await add('first', 1);
+    await add('keep', 3);
+    await add('first', 1);
+    const gen = await inst.snapshot();
+    await inst.close();
+    expect(gen.config.live[0].name).toMatch(/^first\//);
+
+    const sub = await provider.subProvider('keep');
+    const openFile = sub.openFile;
+    sub.openFile = async () => { throw new Error('crash'); };
+    await expect(restoreLatestInstanceSnapshot(provider)).rejects.toThrow('crash');
+    sub.openFile = openFile;
+
+    inst = await connectWalInstance(provider);
+    expect(await (await (await inst.db('keep')).collection('c')).countDocuments({})).toBe(3);
+    expect(await (await (await inst.db('first')).collection('c')).countDocuments({})).toBe(2);
+    await inst.close();
+    expect(await provider.listFiles()).not.toContain('__restoring__.bj');
+  });
+
+  it('refuses a half-restored root whose snapshot is gone', async () => {
+    const provider = new MemoryStorageProvider();
+    const inst = await connectWalInstance(provider);
+    await (await (await inst.db('keep')).collection('c')).insertOne({ n: 1 });
+    await inst.close();
+    await (await provider.openFile('__restoring__.bj', { create: true })).close();
+    await expect(connectWalInstance(provider)).rejects.toThrow(/restore was interrupted/);
+  });
+
   it('refuses a root that is itself a database', async () => {
     const provider = new MemoryStorageProvider();
     const db = await connectWal(provider);

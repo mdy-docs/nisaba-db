@@ -66,3 +66,28 @@ int applied_mark_store(bj_ns *ns, uint64_t applied) {
     bj_builder_free(b);
     return e;
 }
+
+int restoring_begin(bj_ns *ns) {
+    bj_io io;
+    int e = ns->open(ns->ctx, RESTORING_FILE, (uint32_t)strlen(RESTORING_FILE),
+                     BJ_NS_CREATE, &io);
+    if (e) return e;
+    if (io.sync) e = io.sync(io.ctx);
+    if (io.close) io.close(io.ctx);
+    if (!e && ns->sync) e = ns->sync(ns->ctx);
+    return e;
+}
+
+int restoring_end(bj_ns *ns) {
+    int e = ns->remove(ns->ctx, RESTORING_FILE, (uint32_t)strlen(RESTORING_FILE));
+    if (!e && ns->sync) e = ns->sync(ns->ctx);
+    return e;
+}
+
+int restoring_present(bj_ns *ns) {
+    bj_io io;
+    if (ns->open(ns->ctx, RESTORING_FILE, (uint32_t)strlen(RESTORING_FILE), 0, &io))
+        return 0;
+    if (io.close) io.close(io.ctx);
+    return 1;
+}

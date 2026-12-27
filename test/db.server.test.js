@@ -2019,9 +2019,10 @@ for (const engine of ENGINES) {
      * This waits for whichever comes first and reports which it was --
      * and, with `killAfterRestore` set, kills the member that many
      * milliseconds after it announces a restore, which is the only place
-     * a test can stand INSIDE one.
+     * a test can stand INSIDE one. `begun` holds that clock until the disk
+     * shows what the test is waiting for.
      */
-    async function boot(port, dir, killAfterRestore = -1) {
+    async function boot(port, dir, killAfterRestore = -1, begun = () => true) {
       const [cmd, args, opts] = engine.argv(dir, port, RAFT);
       const proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
       let text = '';
@@ -2030,7 +2031,7 @@ for (const engine of ENGINES) {
       proc.once('exit', () => { gone = true; });
       let killed = false;
       for (let i = 0; i < 40000 && !gone; i++) {
-        if (killAfterRestore >= 0 && /restoring snapshot/.test(text)) {
+        if (killAfterRestore >= 0 && /restoring snapshot/.test(text) && begun()) {
           await sleep(killAfterRestore);
           killed = true;
           proc.kill('SIGKILL');
@@ -2228,8 +2229,8 @@ for (const engine of ENGINES) {
        * restore only runs on a member that has just crashed, and a
        * machine that crashed once will crash again.
        *
-       * Killed at a spread of offsets from the moment it says it is
-       * restoring -- 0ms is inside the removals, later ones inside the
+       * Killed as it says it is restoring, and then at a spread of offsets
+       * from the first removal -- 0ms is inside those, later ones inside the
        * copy, where a partly restored file already carries an applied
        * index and could talk the next boot out of finishing the job.
        */
@@ -2239,7 +2240,7 @@ for (const engine of ENGINES) {
 
       let interrupted = 0, insideRestore = 0;
       const notes = [];
-      for (const delay of [0, 1, 2, 4, 8, 16]) {
+      for (const delay of [-1, 0, 1, 2, 4, 8, 16]) {
         fs.rmSync(st.dir, { recursive: true, force: true });
         fs.cpSync(pristine, st.dir, { recursive: true });
         /* Fresh from the RAW fixture each attempt, so the mark comes back
@@ -2247,7 +2248,16 @@ for (const engine of ENGINES) {
          * no restore to interrupt). */
         fs.rmSync(path.join(st.dir, '__applied__.bj'), { force: true });
 
-        const hit = await boot(port, st.dir, delay);
+        /* From the first file to change, not from the announcement: a sync
+         * sits between the two, and takes as long as the disk likes. The
+         * -1 is the announcement itself. */
+        const untouched = JSON.stringify(dbFiles(pristine));
+        const changed = () => {
+          try { return JSON.stringify(dbFiles(st.dir)) !== untouched; }
+          catch { return true; }   /* removed between the listing and the stat */
+        };
+        const hit = await (delay < 0 ? boot(port, st.dir, 0)
+                                     : boot(port, st.dir, delay, changed));
         if (!hit.interrupted) {
           hit.proc.kill();
           await waitExit(hit.proc);
@@ -2293,6 +2303,54 @@ for (const engine of ENGINES) {
         ' the half-restored files this test is named for were never on disk:' +
         ` ${notes.join('; ')}`).toBeGreaterThan(0);
     }, 180000);
+
+    /*
+     * The same crash, built instead of raced. The restore copies databases
+     * in the order the directory lists them, which is the filesystem's
+     * choice: the race above only bites where DOOMED comes first, because
+     * its record alone puts the floor at the base. Here it always does.
+     */
+    it('finishes a restore cut off after the database that holds the floor',
+       async () => {
+      const port = SLOT + 0;
+      const st = unusable();
+      const { gen, config: { live } } = st.g2;
+      const halfRestored = () => {
+        for (const f of Object.keys(dbFiles(st.dir))) fs.rmSync(path.join(st.dir, f));
+        for (const { role, name } of live) {
+          const bytes = fs.readFileSync(path.join(st.dir, `__snap__-${gen}-${role}.bj`));
+          const kept = name.startsWith(`${SAFE}/`);
+          fs.mkdirSync(path.dirname(path.join(st.dir, name)), { recursive: true });
+          fs.writeFileSync(path.join(st.dir, name),
+            kept && bytes.length > 100000 ? bytes.subarray(0, bytes.length >> 1) : bytes);
+        }
+        fs.writeFileSync(path.join(st.dir, '__restoring__.bj'), '');
+      };
+      halfRestored();
+
+      const b = await boot(port, st.dir);
+      try {
+        expect(b.serving, tail(b)).toBe(true);
+        const c = await connectServer(port, { keepAliveMs: 0 });
+        expect(await c.db(SAFE).collection('keep').countDocuments({}),
+          `it served half a restore:\n    ${tail(b)}`).toBe(KEPT);
+        expect(await c.listDatabases()).not.toContain(DOOMED);
+        await c.close();
+        expect(fs.existsSync(path.join(st.dir, '__restoring__.bj'))).toBe(false);
+      } finally {
+        b.proc.kill();
+        await waitExit(b.proc);
+      }
+
+      /* And with nothing left to finish it from, it does not start. */
+      halfRestored();
+      for (const f of genFiles(st.dir, gen)) fs.rmSync(path.join(st.dir, f));
+      const lost = await boot(port + 1, st.dir);
+      lost.proc.kill();
+      await waitExit(lost.proc);
+      expect(lost.serving, tail(lost)).toBe(false);
+      expect(lost.stderr()).toMatch(/a restore was interrupted/);
+    }, 60000);
 
     it('ignores a mark that does not cover the log, and restores anyway', async () => {
       /*

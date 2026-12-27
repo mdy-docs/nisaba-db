@@ -48,4 +48,8 @@ void        root_fill(root_state *st, dbi_root *out);
  */
 int root_list_files(root_state *st, const char *db, uint32_t db_len, dbuf *out);
 
+/* Make the names in one database's directory durable. A file's own sync does
+ * not cover its entry, and an instance namespace's sync is the root's. */
+int root_sync_db(root_state *st, const char *db, uint32_t db_len);
+
 #endif /* NISABA_SERVER_ROOT_H */

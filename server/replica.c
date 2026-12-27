@@ -1298,6 +1298,17 @@ static int restore_live_files(replica *r, const dbuf *latest) {
     return BJ_OK;
 }
 
+/* Half-restored, and the generation it was being restored from is gone or
+ * older than the log: there is no state here to serve, nor one to build. */
+static int restore_lost(void) {
+    fprintf(stderr, "nisaba: refusing to start: a restore was interrupted (%s) and the"
+                    " snapshot it was copying can no longer be read, so the databases here"
+                    " are incomplete. Put the snapshot back, or empty this directory and"
+                    " join the cluster again.\n", RESTORING_FILE);
+    fflush(stderr);
+    return REPLICA_REFUSED;
+}
+
 /*
  * A committed generation whose boundary is past the log's base is an
  * adoption that never finished: an install (or a local compaction)
@@ -1309,7 +1320,8 @@ static int restore_live_files(replica *r, const dbuf *latest) {
  * boundary exactly as the adoption would have (rn_rebase_log).
  */
 static int restore_if_unusable(replica *r) {
-    if (!sst_has_latest(r->store)) return BJ_OK;
+    const int resuming = restoring_present(r->ns);
+    if (!sst_has_latest(r->store)) return resuming ? restore_lost() : BJ_OK;
     dbuf latest = {0};
     int has = 0;
     int e = sst_latest(r->store, &latest, &has);
@@ -1329,9 +1341,12 @@ static int restore_if_unusable(replica *r) {
             (void)read_u64(&vc, &bterm);
         }
     }
-    if (!boundary) { dbuf_free(&latest); return BJ_OK; }
-
     const uint64_t base = elog_base_index(r->log);
+    if (resuming && (!boundary || boundary < base)) {
+        dbuf_free(&latest);
+        return restore_lost();
+    }
+    if (!boundary) { dbuf_free(&latest); return BJ_OK; }
 
     /*
      * REASON ONE: an adoption that never finished. A committed generation
@@ -1397,11 +1412,20 @@ static int restore_if_unusable(replica *r) {
         }
     }
 
-    if (!unfinished && !unaccountable) { dbuf_free(&latest); return BJ_OK; }
+    /*
+     * REASON THREE: a restore for either of those was itself interrupted
+     * (applied.h's RESTORING_FILE). Asked last and trusted over the floor,
+     * which a half-copied instance answers wrongly.
+     */
+    if (!unfinished && !unaccountable && !resuming) { dbuf_free(&latest); return BJ_OK; }
 
     if (unfinished) {
         fprintf(stderr, "nisaba: restoring snapshot at index %llu (an adoption did not"
                         " finish before the last crash)\n",
+                (unsigned long long)boundary);
+    } else if (resuming) {
+        fprintf(stderr, "nisaba: restoring snapshot at index %llu (an earlier restore"
+                        " was interrupted)\n",
                 (unsigned long long)boundary);
     } else {
         fprintf(stderr, "nisaba: restoring snapshot at index %llu: the live files"
@@ -1416,8 +1440,9 @@ static int restore_if_unusable(replica *r) {
      * behind would rewind a restored file on the next recovery. Every
      * current database file goes; the copies below bring back the ones
      * the snapshot holds. */
+    e = restoring_begin(r->ns);
     dbuf dbs = {0};
-    e = dbi_list(r->inst, &dbs);
+    if (!e) e = dbi_list(r->inst, &dbs);
     if (!e) {
         cur c = { dbs.data, dbs.len, 0 };
         uint32_t ndb = 0;
@@ -1479,7 +1504,22 @@ static int restore_if_unusable(replica *r) {
         r->log_io = io;
         r->host_owns_log = 1;
     }
-    return BJ_OK;
+
+    /* The names as well as the bytes, and only then is it over. */
+    dbs = (dbuf){0};
+    e = dbi_list(r->inst, &dbs);
+    cur c = { dbs.data, dbs.len, 0 };
+    uint32_t ndb = 0;
+    if (!e) e = array_begin(&c, &ndb);
+    for (uint32_t i = 0; !e && i < ndb; i++) {
+        const uint8_t *dn; uint32_t dlen;
+        e = take_string(&c, &dn, &dlen);
+        if (!e) e = root_sync_db(r->rt, (const char *)dn, dlen);
+    }
+    dbuf_free(&dbs);
+    if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
+    if (!e) e = restoring_end(r->ns);
+    return e;
 }
 
 /* Crashed attempts and superseded generations, swept at open the way

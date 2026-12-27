@@ -64,4 +64,22 @@ int applied_mark_load(bj_ns *ns, uint64_t *out);
  * is the whole contract. */
 int applied_mark_store(bj_ns *ns, uint64_t applied);
 
+/*
+ * A RESTORE IS UNDER WAY: the live files are being replaced from the
+ * committed generation and are, until this file is gone, neither state.
+ *
+ * Nothing in the files themselves can say so. The floor is a max over
+ * databases, so the first one copied back answers for the whole instance,
+ * and a restart after a crash part-way would find nothing to repair and
+ * serve the databases the copy had not reached -- short, or missing.
+ *
+ * Existence is the whole record. Begun before the first file is removed
+ * and ended after the last is durable; both are synced before returning.
+ */
+#define RESTORING_FILE "__restoring__.bj"
+
+int restoring_begin(bj_ns *ns);
+int restoring_end(bj_ns *ns);
+int restoring_present(bj_ns *ns);
+
 #endif /* NISABA_SERVER_APPLIED_H */

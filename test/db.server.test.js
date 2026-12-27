@@ -6578,9 +6578,8 @@ describe.each(ENGINES.filter((e) => e.ready()))(
        * cannot record where it got to either loops or skips the rest of
        * the collection, and the finished index quietly answers short.
        *
-       * The C session owns that cursor here (the JS twin is covered by
-       * db.scalar-id.test.js), and every other test in this suite drives
-       * it with generated ObjectIds alone. So: ids of every admissible
+       * Every other test in this suite drives that cursor with generated
+       * ObjectIds alone. So: ids of every admissible
        * type, in an order that makes the scan cross each type boundary,
        * with the chunk size small enough that the cursor is written and
        * re-read many times over.
@@ -6688,6 +6687,48 @@ describe.each(ENGINES.filter((e) => e.ready()))(
         }
         expect(await coll.countDocuments({ team: 3 })).toBe(462);
         await client.close();
+      } finally { proc.kill(); }
+    }, 120000);
+
+    it('opened in Node mid-build, it is kept up to date and not used, and a server finishes it', async () => {
+      const port = SLOT + 5;
+      let { proc, dir } = await startServer(engine, port,
+        ['--raft', '1', '--index-chunk', '32'], -1);
+      try {
+        const client = await connectServer(port);
+        await seed(client.db(DB).collection('docs'), 6000, 13);
+        /* A second connection: the first waits behind its own build. */
+        const watcher = await connectServer(port);
+        const wcoll = watcher.db(DB).collection('docs');
+        client.db(DB).collection('docs').createIndex({ team: 1 }).catch(() => {});
+        while (!(await wcoll.listIndexes()).some((ix) => ix.name === 'team_1'));
+        proc.kill('SIGKILL');
+        await new Promise((r) => proc.once('exit', r));
+        await watcher.close().catch(() => {});
+        await client.close().catch(() => {});
+
+        const provider = new NodeFSStorageProvider(path.join(dir, DB));
+        const db = await connect(provider);
+        const docs = await db.collection('docs');
+        const def = (await docs.listIndexes()).find((ix) => ix.name === 'team_1');
+        expect(def?.building).toBe(true);
+        expect(await docs.countDocuments({ team: 3 })).toBe(462);
+        await docs.insertOne({ n: -1, team: 3 });
+        expect(await docs.countDocuments({ team: 3 })).toBe(463);
+        await db.close();
+        await provider.close();
+
+        ({ proc } = await startServer(engine, port, ['--raft', '1'], 0, dir));
+        const again = await connectServer(port);
+        const coll = again.db(DB).collection('docs');
+        for (const end = Date.now() + 60000; ;) {
+          const ix = (await coll.listIndexes()).find((d) => d.name === 'team_1');
+          if (ix && !ix.building) break;
+          if (Date.now() > end) throw new Error('the server never finished the build');
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(await coll.findByIndex('team_1', [3])).toHaveLength(463);
+        await again.close();
       } finally { proc.kill(); }
     }, 120000);
 

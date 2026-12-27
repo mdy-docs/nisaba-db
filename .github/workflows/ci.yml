@@ -57,6 +57,10 @@ jobs:
         run: ./build/build-native.sh
       - name: Structures fuzz (ASan + UBSan)
         run: ./build/build-native.sh --fuzz 20000
+      # Seeds 1..500, the same ones every time: a failure here is this
+      # commit's, and `--sim-seed N` replays it anywhere.
+      - name: Raft simulator (ASan + UBSan)
+        run: ./build/build-native.sh --sim 500
 
   wasi:
     runs-on: ubuntu-latest

@@ -140,9 +140,31 @@ Now the replication roadmap. Having read the new primitives' contracts, here's t
 
 7. ✅ DONE — Testing, throughout. The simulator (partitions, delays, chaos) had run since 5a; the crash-point half is now built. test/db.wal-crash.test.js sweeps a crash across EVERY mutating call of a fixed workload over connectWal — a provider that dies at mutation N and stays dead, so the durable bytes freeze at the instant and reopen is the reboot — covering append/sync/apply/mid-batch/commit-marker without naming the boundaries, plus a nested sweep crashing recovery itself. The invariants are the brief's, as assertions: nothing acked lost, replay exactly-once (an $inc counter must equal the count of $inc commands in the log — a set is idempotent by accident, a counter is not), documents and index entries land together or not at all, recovery is a fixpoint. test/raft-crash.test.js does the replicated boundaries in the simulator over flush-shadow disks (durable = bytes at last successful flush; the Nth flush can be armed to die mid-fsync): a follower dying between accepting entries and acking (the unacked entry never counts toward commit), a leader dying between commit and apply (the successor commits the same prefix; the reborn leader replays exactly once), seeded chaos crash-stop rounds, and the snapshot install interrupted mid-staging, after its manifest commits, and mid-adopt. The C server's mid-adopt window is covered by forged directory states in test/db.server.test.js (assembled from real runs into exactly what a crash at each boundary leaves), plus a kill -9 under load; forging found and fixed a real bug — restore_if_stale wrote the OLD log's hard state into the fresh boundary-based log, whose base term can exceed it, so the exact state the restore exists for was also the state it could not boot from.
 
+## The C node's simulator, and what it found
+
+`test/native/raft_sim.c` (`./build/build-native.sh --sim [n [first-seed]]`,
+500 seeds in CI) plays random schedules against the C Raft node, its log and
+its snapshot store: delay, loss, duplication, partitions, crashes and torn
+writes, compaction, membership changes. `--sim-seed N` replays one seed with
+a trace. The host's half (`server/replica.c`) is restated in the simulator,
+not run, so a rule changed there has to be changed in both.
+
+It found eleven problems, listed in its `KNOWN` table and NOT FIXED YET. Each
+is worked around in the simulator so that it does not hide the next;
+`--sim-strict` leaves them live. The first two were also reproduced on the
+real server: a restart that forgets a membership change its log was compacted
+past, which can split a cluster, and a restarted single voter that never
+speaks to its learner.
+
+Three of them (a restart adopting a change that never committed, a promoted
+member refusing its vote, a survivor stranded by the leader's removal) come
+from one choice: membership takes effect at APPLY. Fix them together. The
+restart scan's latest-in-log rule causes the first and heals the third, so
+changing that rule alone trades one for the other.
+
 ## Standing debt
 
-None. The last one is paid:
+None beyond the simulator's findings above. The last one is paid:
 
 **`dropDatabase` is replicated now.** It used to be answered outright by
 whichever member took it, so on a leader it removed a directory the

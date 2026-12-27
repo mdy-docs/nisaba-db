@@ -28,6 +28,7 @@ import {
   connectHttp, parseBaseUrl, ObjectId, ServerError, WIRE_OPS
 } from '../src/db-http-client.js';
 import { WIRE_OPS as TCP_WIRE_OPS } from '../src/db-server-client.js';
+import { portAllocator } from './helpers/ports.js';
 
 /*
  * The binary under test, overridable so the same suite can be pointed at
@@ -39,10 +40,7 @@ import { WIRE_OPS as TCP_WIRE_OPS } from '../src/db-server-client.js';
 const NATIVE = process.env.NISABA_SERVER_BIN || 'build/lib/nisaba-server';
 const REQUIRED = process.env.NISABA_SERVER_TESTS === 'required';
 
-/* A base far from db.server.test.js's 18000 and db.http-front.test.js's
- * 40000 blocks: the files run in parallel workers. */
-let portSlot = 1;
-const nextPort = () => 46000 + (portSlot++) * 500 + (process.pid % 500);
+const nextPort = portAllocator('db.http-client');
 
 async function startServer(port, extra = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nisaba-httpc-'));

@@ -28,6 +28,7 @@ import path from 'node:path';
 import { connectServer, ObjectId } from '../src/db-server-client.js';
 import { toExtendedJson } from '../src/extended-json.js';
 import { DbHttpFront } from '../src/db-http-front.js';
+import { portAllocator } from './helpers/ports.js';
 
 /*
  * The binary under test, overridable so the same suite can be pointed at
@@ -45,10 +46,7 @@ const wasmtime = (() => {
 })();
 const REQUIRED = process.env.NISABA_SERVER_TESTS === 'required';
 
-/* A base far from db.server.test.js's 18000 block: the two files run in
- * parallel workers and can be alive at once. */
-let portSlot = 1;
-const nextPort = () => 40000 + (portSlot++) * 1000 + (process.pid % 1000);
+const nextPort = portAllocator('db.http-front');
 
 const ENGINES = [
   {

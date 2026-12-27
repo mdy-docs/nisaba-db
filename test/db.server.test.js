@@ -30,8 +30,15 @@ import { RaftNode } from '../src/raft.js';
 import { TcpRaftTransport } from '../src/raft-transport-tcp.js';
 import { joinGroup, leaveGroup } from '../src/raft-host.js';
 import { downgradeToV1 } from './helpers/v1-fixture.js';
+import { portAllocator } from './helpers/ports.js';
 
 await ready();
+
+/* Distinct ports, allocated as suites are declared: two servers are alive
+ * at once whenever vitest's teardown of one overlaps the setup of the
+ * next, and a bound port is the one resource these tests cannot make a
+ * fresh copy of. */
+const nextPort = portAllocator('db.server');
 
 /*
  * The binary under test, overridable so the same suite can be pointed at
@@ -350,7 +357,7 @@ describe.skipIf(!have(NATIVE))('nisaba-server: frames over a pipe (native, --std
 
 describe.skipIf(!have(WASIP2) || !wasmtime)('nisaba-server: frames over TCP (wasm32-wasip2)', () => {
   let dir, proc, sock, call;
-  const port = 18000 + (process.pid % 1000);
+  const port = nextPort();
 
   beforeAll(async () => {
     dir = await seedDb();
@@ -454,20 +461,6 @@ const ENGINES = [
   }
 ];
 
-/* Distinct ports, allocated as suites are declared: two servers are alive
- * at once whenever vitest's teardown of one overlaps the setup of the
- * next, and a bound port is the one resource these tests cannot make a
- * fresh copy of. 18000 belongs to the protocol suite above. Slots are
- * 500 wide -- no suite offsets anywhere near that -- because at 1000 the
- * 49th slot walked off the end of the port space, and the failure was a
- * parse error in whichever suite happened to be declared last. */
-let portSlot = 1;
-const nextPort = () => {
-  const port = 18000 + (portSlot++) * 500 + (process.pid % 500);
-  if (port > 65000) throw new Error(`port slots exhausted (${port})`);
-  return port;
-};
-
 async function startServer(engine, port, extra = [], docs = 0, reuse = null) {
   // docs < 0: an EMPTY directory -- no catalog, no collection, nothing.
   // The server makes the database itself, which is the whole point of
@@ -489,7 +482,12 @@ async function startServer(engine, port, extra = [], docs = 0, reuse = null) {
   let text = '';
   proc.stderr.on('data', (d) => { text += String(d); });
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`${engine.name} server did not start`)), 30000);
+    const failed = (why) => {
+      clearTimeout(t);
+      reject(new Error(`${engine.name} server did not start (${why}): ${text}`));
+    };
+    const t = setTimeout(() => failed('30s'), 30000);
+    proc.once('close', (code, signal) => failed(`exited ${code ?? signal}`));
     proc.stderr.on('data', (d) => {
       if (String(d).includes('serving')) {
         clearTimeout(t);
@@ -1960,7 +1958,7 @@ for (const engine of ENGINES) {
      * declared last). Tests run sequentially and each kills its servers,
      * but killAfterRestore leaves sockets in TIME_WAIT, so each test still
      * gets its own offset within the slot. */
-    const SLOT = nextPort();
+    const SLOT = nextPort(400);   // four servers, 80 apart
     /* No AUTOMATIC snapshots: this suite builds its generations by hand
      * and needs to know that the two it took are the two on disk. */
     const RAFT = ['--raft', '1', '--snapshot-entries', '0'];
@@ -2442,13 +2440,12 @@ for (const engine of ENGINES) {
     const CLOCK = ['--election-timeout', '600:1200', '--heartbeat', '150'];
     /*
      * ONE SLOT, ALLOCATED AT DECLARATION, like every other suite here --
-     * and the six clusters below packed into it 80 apart. nextPort() is a
-     * global counter with a hard end, so calling it per TEST rather than
-     * per suite walks off that end and the failure lands on whichever
-     * suite happens to be declared last: "port slots exhausted (65520)",
-     * which is what this did until it did not.
+     * and the clusters below packed into it 80 apart, which is why it asks
+     * for a wide one. The file's window has a hard end, so calling
+     * nextPort() per TEST rather than per suite walks off it, and the
+     * failure lands on whichever suite happens to be declared last.
      */
-    const SLOT = nextPort();
+    const SLOT = nextPort(600);
     const at = (k) => SLOT + k * 80;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const waitExit = (p) => new Promise((r) => {

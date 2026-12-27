@@ -28,14 +28,16 @@ import {
   BackupAgent, restoreFromS3, shipGenerationFromDir, verifyManifestBytes, crc32,
   SNAP_PREFIX as BACKUP_SNAP_PREFIX
 } from '../src/db-backup.js';
+import { portAllocator } from './helpers/ports.js';
 
 const NATIVE = 'build/lib/nisaba-server';
 const haveNative = fs.existsSync(NATIVE);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nextPort = portAllocator('db.backup');
 
 
 describe.skipIf(!haveNative)('the backup agent: nisaba-server to an object store', () => {
-  const port = 31000 + (process.pid % 400);
+  const port = nextPort();
     let proc = null;
   let dir = null;
   let client = null;
@@ -146,7 +148,7 @@ describe.skipIf(!haveNative)('the backup agent: nisaba-server to an object store
 });
 
 describe.skipIf(!haveNative)('the restore half: S3 back to a serving member', () => {
-  const port = 31600 + (process.pid % 300);
+  const port = nextPort();
   let srcProc = null;
   let srcDir = null;
   let client = null;
@@ -282,7 +284,7 @@ describe.skipIf(!haveNative)('one artifact, three hands: C server, S3, JS host',
   it('backed up from a C member, restored into a JS-hosted instance', async () => {
     // The C member: two databases, one shipped generation.
     const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nisaba-xh-c-'));
-    const port = 32300 + (process.pid % 300);
+    const port = nextPort();
     const proc = spawn(path.resolve(NATIVE), ['--port', String(port), '--raft', '1'],
       { cwd: srcDir, stdio: ['ignore', 'pipe', 'pipe'] });
     let client = null;
@@ -339,7 +341,7 @@ describe.skipIf(!haveNative)('one artifact, three hands: C server, S3, JS host',
     const dstDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nisaba-xh-c2-')) + '/root';
     const r = await restoreFromS3({ s3, instance: 'js2c', into: dstDir });
     expect(r.gen).toBe(1);
-    const port = 32650 + (process.pid % 300);
+    const port = nextPort();
     const proc = spawn(path.resolve(NATIVE), ['--port', String(port), '--raft', '1'],
       { cwd: dstDir, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';

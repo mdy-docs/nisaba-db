@@ -48,6 +48,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { connectServer, ObjectId } from '../src/db-server-client.js';
+import { portAllocator } from './helpers/ports.js';
 
 const NATIVE = process.env.NISABA_SERVER_BIN || 'build/lib/nisaba-server';
 const have = (p) => fs.existsSync(p);
@@ -58,11 +59,8 @@ if (REQUIRED && !enabled) {
 }
 
 const DB = 'busy';
-/* Clear of db.server.test.js's 18000 block and db.http-front.test.js's
- * 40000 one; those two already meet at the top of their ranges, so this
- * file takes a small fixed window of its own rather than a slot scheme
- * that could grow into either. */
-const PORT = 33000 + (process.pid % 900);
+/* One window for the file: every server below is an offset from this. */
+const PORT = portAllocator('db.concurrency')(200);
 
 /*
  * `reuse` is a directory to start over the top of, and it is what a RESTART
@@ -85,6 +83,21 @@ async function startServer(port, extra = [], reuse = null) {
     });
   });
   return { proc, dir, stderr: () => err };
+}
+
+/*
+ * A filter whose scan of `coll` takes at least `ms` HERE. One `^x*y$` over
+ * the x's these tests store walks every character of every document, and how
+ * long that is depends on the machine: sized by hand, it was seconds once
+ * and 1.18 on a newer CI runner, inside the timeout it had to outlast. So
+ * one is timed, and the filter asks for as many as it takes.
+ */
+async function slowFilter(coll, ms) {
+  const once = { pad: { $regex: '^x*y$' } };
+  const started = Date.now();
+  await coll.countDocuments(once);
+  const took = Math.max(1, Date.now() - started);
+  return { $or: Array(Math.max(1, Math.ceil(ms / took))).fill(once) };
 }
 
 describe.skipIf(!enabled)('a busy server: many clients, deep pipelines', () => {
@@ -521,8 +534,9 @@ describe.skipIf(!enabled)('a busy server: long reads on reader threads', () => {
         await coll.insertMany(Array.from({ length: 100 }, (_, k) => ({ n: n + k, pad: PAD })));
       }
 
+      const slow = await slowFilter(coll, 3000);
       const started = Date.now();
-      const matched = await coll.countDocuments({ pad: { $regex: '^x*y$' } });
+      const matched = await coll.countDocuments(slow);
       const took = Date.now() - started;
       expect(matched).toBe(0);               // no document ends in y
       /* The read really did outlive the timeout -- otherwise this asserts
@@ -593,6 +607,8 @@ describe.skipIf(!enabled)('a busy server: long reads on reader threads', () => {
           (_, k) => ({ n: n + k, pad: PAD })));
       }
 
+      const slow = await slowFilter(coll, 3000);
+
       /*
        * AFTER the seeding, and with the client's own keepalive off. Seeding
        * 24MB takes several seconds during which a bystander would be
@@ -605,7 +621,7 @@ describe.skipIf(!enabled)('a busy server: long reads on reader threads', () => {
       const started = Date.now();
       /* Not awaited: it holds the serving thread while the bystander speaks
        * into a server that cannot listen. */
-      const blocking = coll.countDocuments({ pad: { $regex: '^x*y$' } });
+      const blocking = coll.countDocuments(slow);
       await new Promise((r) => setTimeout(r, 200));      // let it get inside
 
       /* Sent while nobody could be heard, and it must be answered rather

@@ -16,9 +16,7 @@
     "./backup": { "types": "./types/backup.d.ts", "default": "./src/db-backup.js" },
     "./extended-json": { "default": "./src/extended-json.js" },
     "./wasm": { "types": "./types/wasm.d.ts", "default": "./src/nisaba-wasm.js" },
-    "./coordinator": { "types": "./types/coordinator.d.ts", "default": "./src/db-coordinator.js" },
-    "./wal": { "types": "./types/wal.d.ts", "default": "./src/db-wal.js" },
-    "./wal-instance": { "default": "./src/db-wal-instance.js" }
+    "./coordinator": { "types": "./types/coordinator.d.ts", "default": "./src/db-coordinator.js" }
   },
   "files": [
     "build",

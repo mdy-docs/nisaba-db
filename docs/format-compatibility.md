@@ -86,7 +86,7 @@ new file kinds that old readers' sweep patterns don't match.
 **Worked example: the catalog's applied index (no bump).** A
 `dropCollection` deletes the files that recorded what had been applied, so
 the catalog records it too — the one structure a drop both keeps and
-writes (`catalog_note_applied` in C, `Db.noteApplied` in JS). Judged
+writes (`catalog_note_applied`). Judged
 against the rules above:
 
 - *No byte changed shape.* The applied index is per-tree metadata
@@ -100,15 +100,8 @@ against the rules above:
 - *A new reader on an old database* finds zero and falls back to the same
   max, which is what every pre-fix database looks like.
 
-What that leaves is the risk a version stamp cannot catch: the two hosts
-DISAGREEING. If one wrote the field and the other could not see it, the
-floors would differ about which entries are applied and replay would
-resume where the files are not. So it is tested in both directions, with
-the log **compacted past the drop** so that the catalog is the only place
-the answer exists — *the applied index a drop leaves in the catalog
-crosses in both directions* (`db.wal-instance.test.js`). Without the
-compaction the test would pass on a host that ignores the field, by
-replaying the entries and arriving at the same number by accident.
+A Node host opening the database keeps the number and does not use it: it
+has no log to resume.
 
 Changes that DO need a bump: anything that alters the meaning of
 existing bytes — key encodings, journal record layout, tree node

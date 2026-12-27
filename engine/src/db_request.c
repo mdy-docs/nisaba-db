@@ -490,8 +490,8 @@ static void accumulate(const uint8_t *res, size_t res_len,
  * This is where a change stream comes from, and it costs almost nothing
  * because a LOGGED COMMAND already names the one document it touched:
  * the planner expanded updateMany into one command per matched document
- * before any of this ran. The derivation is the one every other host of
- * this library makes (src/nisaba-wasm.js's _applyCommand), including
+ * before any of this ran. The derivation is the one the JavaScript
+ * driver makes for its own writes (src/nisaba-wasm.js), including
  * the one read it cannot avoid -- an update names its CHANGES, not its
  * outcome, so the document has to be read back to say what it now is.
  * Live, that read happens right after the apply; replayed, it happens
@@ -1290,7 +1290,7 @@ static int respond_batch(dbs *s, uint64_t client, uint64_t id, dc_cursor *cur,
  *
  * `index` 0: nothing is staged for DDL. An index build commits catalog
  * and index files but not the primary tree, so a staged applied-index
- * would not persist with it (src/db-wal.js says the same, at length).
+ * would not persist with it.
  */
 static int do_ddl(dbs *s, const char *coll, uint32_t coll_len, int wreq,
                   const uint8_t *a, size_t a_len,

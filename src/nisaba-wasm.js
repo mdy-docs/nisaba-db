@@ -181,29 +181,6 @@ function check(code) {
 }
 
 /**
- * Is `err` a DETERMINISTIC command failure -- one every replica applying
- * the same command against the same state would reach -- rather than
- * this replica alone failing?
- *
- * A replicated apply loop rests on the distinction: a deterministic
- * failure is a result to report, anything else is divergence and the
- * node must stop rather than skip an entry and fork the state.
- *
- * Three conditions, all required. It must carry a numeric code, C must
- * classify that code as deterministic (db_validate.h -- an allowlist,
- * because an unclassified code has to be presumed divergence), and it
- * must carry no `cause`: a cause means a bridged host exception was
- * swallowed into this error (bridgeHandle turns a storage failure into a
- * short write so C can unwind), and the storage failing is exactly the
- * kind of thing one replica does alone.
- */
-function isDeterministicError(err) {
-  if (!err || typeof err.code !== 'number' || err.code === 0) return false;
-  if (err.cause) return false;
-  return requireModule()._dvw_is_deterministic(err.code) === 1;
-}
-
-/**
  * Copy `bytes` into the WASM heap, invoke `fn(ptr, len)`, then free. The C
  * builder copies immediately, so the scratch allocation is safe to release.
  */
@@ -941,10 +918,7 @@ function catalogOpenPlan(entry, collName) {
 let bulkCtx = 0;
 
 /**
- * Run a bulkWrite against `target` -- any object with the collection
- * write methods, so both Collection and WalCollection share this one loop
- * instead of the two near-identical copies they used to carry
- * (src/db-wal.js's own comment: "Same loop as the inner bulkWrite").
+ * Run a bulkWrite against `target`, a Collection.
  *
  * The grammar -- which operation names exist, which fields each requires
  * -- is C's (db_bulk.h), validated for the whole list before anything
@@ -1030,144 +1004,6 @@ async function runBulkWrite(target, operations, ordered) {
     throw err;
   }
   return result;
-}
-
-/**
- * WAL command opcodes, as db_wal.h numbers them. The wire spellings ("i",
- * "u", "createIndex", ...) exist only in engine/src/db_wal.c -- this side
- * dispatches on numbers it cannot mistype.
- */
-const WAL_OP = Object.freeze({
-  INSERT: 0, UPDATE: 1, REPLACE: 2, DELETE: 3,
-  CREATE_INDEX: 4, DROP_INDEX: 5, DROP_COLLECTION: 6,
-  INDEX_BEGIN: 7, INDEX_CHUNK: 8
-});
-
-/** What the host asks for, before the planner resolves it (dc_wal_req). */
-const WAL_REQ = Object.freeze({
-  INSERT_ONE: 0, INSERT_MANY: 1, UPDATE_ONE: 2, UPDATE_MANY: 3,
-  REPLACE_ONE: 4, DELETE_ONE: 5, DELETE_MANY: 6,
-  CREATE_INDEX: 7, DROP_INDEX: 8, DROP_COLLECTION: 9
-});
-
-/** dc_wal_plan_outcome. NOTHING = the request logs nothing at all. */
-const WAL_PLAN = Object.freeze({ NOTHING: 0, MATCHED: 1, UPSERT: 2 });
-
-/**
- * Resolve a write request into the exact commands to append to the log.
- *
- * This is the whole of Phase 6's marshalling: one call replaces the
- * findOne (or projected find) the WAL layer used to run to pin its target
- * before logging, AND the filter that used to travel into the log for an
- * upsert to re-evaluate at apply time. See db_wal.h for both.
- *
- * `collection` is the inner Collection whose documents are being planned
- * against, or null for a request that touches none (the DDL three, and
- * the insert forms, whose ids this side already assigned).
- *
- * Returns { outcome, commands, targetId, preimage }:
- *   commands  one Uint8Array per log entry, in append order
- *   targetId  the matched or upserted _id, or null
- *   preimage  the matched document as it was before, or null -- what
- *             findOneAnd*'s `returnDocument: 'before'` returns, free,
- *             because resolving the target already read it
- */
-function walPlan(collection, collName, req, a, b, { upsert = false, defaultId } = {}) {
-  const M = requireModule();
-  // The seed id crosses as its VALUE form, like every other id in v2.
-  const dBytes = encodeId(defaultId ?? new ObjectId());
-  // DROP_INDEX's `a` is an index name, not a document; everything else
-  // crosses as binjson (db_wal.h's request table).
-  const enc = (v, raw) => v === undefined || v === null
-    ? new Uint8Array(0)
-    : (raw ? textEncoder.encode(v) : encode(v));
-  const aBytes = enc(a, req === WAL_REQ.DROP_INDEX);
-  const bBytes = enc(b, false);
-
-  const n = allocStr(M, collName);
-  const ap = M._malloc(aBytes.length || 1);
-  const bp = M._malloc(bBytes.length || 1);
-  const dp = M._malloc(dBytes.length);
-  const rp = M._malloc(4);
-  let plan = 0;
-  try {
-    if (aBytes.length) M.HEAPU8.set(aBytes, ap);
-    if (bBytes.length) M.HEAPU8.set(bBytes, bp);
-    M.HEAPU8.set(dBytes, dp);
-    plan = M._walw_plan(collection ? collection._collCtx : 0, n.ptr, n.len, req,
-                        ap, aBytes.length, bp, bBytes.length,
-                        upsert ? 1 : 0, dp, dBytes.length, rp);
-    const rc = readI32(M, rp);
-    if (rc !== 0) throw codeError(rc, collName);
-
-    // Heap growth during the call may have swapped the ArrayBuffer, so
-    // every read below goes through a freshly-read M.HEAPU8.
-    const commands = [];
-    for (let i = 0, count = M._walw_count(plan); i < count; i++) {
-      const p = M._walw_cmd_ptr(plan, i);
-      const len = M._walw_cmd_len(plan, i);
-      commands.push(M.HEAPU8.slice(p, p + len));
-    }
-    const prePtr = M._walw_preimage_ptr(plan);
-    const preLen = M._walw_preimage_len(plan);
-    const tid = M._walw_target_id(plan);
-    const tidLen = tid ? M._walw_target_id_len(plan) : 0;
-    return {
-      outcome: M._walw_outcome(plan),
-      commands,
-      preimage: prePtr ? decode(M.HEAPU8.slice(prePtr, prePtr + preLen)) : null,
-      targetId: tid ? decode(M.HEAPU8.slice(tid, tid + tidLen)) : null
-    };
-  } finally {
-    if (plan) M._walw_plan_free(plan);
-    M._free(rp); M._free(dp); M._free(bp); M._free(ap); n.free();
-  }
-}
-
-/**
- * The opcode of a logged command, having validated that every field that
- * opcode requires is present and correctly typed.
- *
- * Applied to every entry before it is replayed, so an entry this version
- * cannot execute is refused rather than skipped: a follower that ignores
- * what it does not understand has silently diverged from one that does.
- */
-function walParse(payload) {
-  const M = requireModule();
-  const op = withBytes(M, payload, (p, n) => M._walw_parse(p, n));
-  if (op < 0) throw codeError(op, 'WAL command');
-  return op;
-}
-
-/** Does the C applier drive this opcode, or does it make and unmake
- * files — which belongs to whoever owns the namespace? */
-function walIsDocument(op) {
-  return requireModule()._walw_is_document(op) === 1;
-}
-
-/**
- * Apply one logged command to an open collection: stage the entry's
- * index, perform the mutation the command names, and return the result —
- * all in C (db_wal.h's dc_wal_apply), which is what lets a host with no
- * JavaScript apply a committed entry.
- */
-function walApply(collection, index, payload) {
-  const M = requireModule();
-  const rc = M._malloc(4);
-  const p = M._malloc(payload.length || 1);
-  let handle = 0;
-  try {
-    if (payload.length) M.HEAPU8.set(payload, p);
-    handle = M._walw_apply(collection._collCtx, index, p, payload.length, rc);
-    const code = readI32(M, rc);
-    if (code !== 0) throw codeError(code, 'apply');
-    const ptr = M._walw_result_ptr(handle);
-    const len = M._walw_result_len(handle);
-    return decode(M.HEAPU8.slice(ptr, ptr + len));
-  } finally {
-    if (handle) M._walw_result_free(handle);
-    M._free(p); M._free(rc);
-  }
 }
 
 let ttlCtx = 0;
@@ -1919,141 +1755,6 @@ class Collection {
     return name;
   }
 
-  /* Record one definition's staged-build state in the catalog entry:
-   * building on/off, and the backfill cursor -- the VALUE form of the
-   * last backfilled _id, whatever type it is -- while on. The C
-   * transform is the same one the server's session uses, so the two
-   * hosts cannot spell the state differently. */
-  _catalogSetIndexBuilding(name, building, cursorBytes) {
-    const entry = this._catalog.search(this.name);
-    const updated = catalogCall((M, ctx) => {
-      const ee = encode(entry);
-      const ep = M._malloc(ee.length || 1);
-      const n = allocStr(M, name);
-      const cp = cursorBytes ? M._malloc(cursorBytes.length) : 0;
-      try {
-        if (ee.length) M.HEAPU8.set(ee, ep);
-        if (cursorBytes) M.HEAPU8.set(cursorBytes, cp);
-        return M._catw_index_building_set(ctx, ep, ee.length, n.ptr, n.len,
-                                          building ? 1 : 0,
-                                          cp, cursorBytes ? cursorBytes.length : 0);
-      } finally { if (cp) M._free(cp); n.free(); M._free(ep); }
-    });
-    this._catalog.add(this.name, updated);
-  }
-
-  /*
-   * THE STAGED BUILD'S JS TWIN (db_session.h's dbs_index_begin /
-   * dbs_index_chunk). These exist so a log written by a replicated
-   * server -- where one createIndex is a begin entry and N chunk
-   * entries -- replays through this host too (db-wal.js's
-   * _applyCommand): the one-artifact contract says a database is
-   * openable by every host, logs included.
-   *
-   * This host is SINGLE-COPY, so it skips the C session's
-   * already-applied guard: a recovery that re-runs an applied chunk
-   * advances the cursor further and later chunks answer done sooner,
-   * which converges on the identical final index (every add is
-   * if-absent) -- there is no second member whose cursor could
-   * disagree.
-   */
-  async indexBegin(keys, options = {}) {
-    const plan = indexCreatePlan(keys, options, this.name);
-    const name = plan.name;
-    if (plan.kind !== 0) throw codeError(-58, 'indexBegin');  // DC_ERR_INDEX_KIND
-    const held = this._indexes.get(name);
-    if (held) {
-      if (held.building) return name;   // replay: the build is under way
-      throw new Error(`Index already exists: ${name}`);
-    }
-
-    const fields = plan.fields;
-    const fileName = plan.files[0];
-    await this._provider.deleteFile(fileName);
-    const tree = new BPlusTree(await this._provider.openFile(fileName, { create: true }), this._order);
-    await tree.open();
-
-    const M = requireModule();
-    const n = allocStr(M, name);
-    const unique = !!plan.unique, sparse = !!plan.sparse;
-    const partialFilterExpression = plan.partialFilterExpression || null;
-    let rc;
-    try {
-      rc = this._marshalPair(fields, partialFilterExpression, (M2, fp, flen, pp, plen) =>
-        M2._dcw_collection_add_index_staged(this._collCtx, n.ptr, n.len, tree.ctx, fp, flen,
-                                            unique ? 1 : 0, sparse ? 1 : 0, pp, plen));
-    } finally {
-      n.free();
-    }
-    if (rc !== 0) {
-      await tree.close();
-      await this._provider.deleteFile(fileName);
-      throw codeError(rc, 'indexBegin');
-    }
-
-    this._indexes.set(name, {
-      kind: 'equality', fields, tree, file: fileName, unique, sparse, partialFilterExpression,
-      expireAfterSeconds: plan.expireAfterSeconds, building: true
-    });
-    this._catalogPutIndex(plan);
-    this._catalogSetIndexBuilding(name, true, null);
-    return name;
-  }
-
-  async indexChunk(name, k) {
-    // Benign on every path that is not "a build in progress" -- the
-    // same answers the C session gives, for the same reasons.
-    const entry = this._catalog.search(this.name);
-    if (!entry) return { advanced: 0, done: true };
-    const state = catalogCall((M, ctx) => {
-      const ee = encode(entry);
-      const ep = M._malloc(ee.length || 1);
-      const n = allocStr(M, name);
-      try {
-        if (ee.length) M.HEAPU8.set(ee, ep);
-        return M._catw_index_building_get(ctx, ep, ee.length, n.ptr, n.len);
-      } finally { n.free(); M._free(ep); }
-    });
-    if (!state.found || !state.building) return { advanced: 0, done: true };
-    if (!this._indexes.get(name)) return { advanced: 0, done: true };
-
-    const M = requireModule();
-    // The cursor is an id of any admissible type, so it travels as bytes
-    // (its value form) rather than as twelve raw ObjectId bytes.
-    const cursorBytes = state.cursor !== undefined ? encodeId(state.cursor) : null;
-    const n = allocStr(M, name);
-    const cp = cursorBytes ? M._malloc(cursorBytes.length) : 0;
-    let rc;
-    try {
-      if (cursorBytes) M.HEAPU8.set(cursorBytes, cp);
-      rc = M._dcw_backfill_step(this._outCtx, this._collCtx, n.ptr, n.len,
-                                cp, cursorBytes ? cursorBytes.length : 0, k);
-    } finally { if (cp) M._free(cp); n.free(); }
-    if (rc !== 0) {
-      // The build cannot complete (a genuine duplicate under unique, an
-      // unindexable document under a non-sparse spec): unwind it --
-      // definition, handles, file -- and surface the code, exactly as
-      // the C chunk apply does.
-      await this.dropIndex(name);
-      throw codeError(rc, 'indexChunk');
-    }
-    const step = this._readOut(requireModule()) ?? {};
-    if (step.done) {
-      const n2 = allocStr(M, name);
-      try {
-        const rc2 = M._dcw_collection_index_set_building(this._collCtx, n2.ptr, n2.len, 0);
-        if (rc2 !== 0) throw codeError(rc2, 'indexChunk');
-      } finally { n2.free(); }
-      const held = this._indexes.get(name);
-      if (held) held.building = false;
-      this._catalogSetIndexBuilding(name, false, null);
-    } else {
-      this._catalogSetIndexBuilding(
-        name, true, step.last !== undefined ? encodeId(step.last) : cursorBytes);
-    }
-    return { advanced: step.advanced ?? 0, done: !!step.done };
-  }
-
   async _createTextIndex(plan, options = {}) {
     const name = plan.name;
     const field = plan.field;
@@ -2207,53 +1908,6 @@ class Collection {
     if (rc !== 0) throw codeError(rc, 'insertOne');
     this._emitChange({ operationType: 'insert', documentKey: { _id }, fullDocument: { ...doc, _id } });
     return { acknowledged: true, insertedId: _id };
-  }
-
-  /**
-   * Apply one logged WAL command — the replay path, shared by crash
-   * recovery and by every replica's Raft apply loop (src/db-wal.js's
-   * _applyCommand).
-   *
-   * The whole mutation is C's (db_wal.h's dc_wal_apply): it stages the
-   * entry's index, performs the write the command names by _id, and
-   * shapes the result. That is what makes a committed entry applicable
-   * without a JavaScript runtime — the reason this method exists rather
-   * than the apply loop calling insertOne/updateOne/deleteOne, which
-   * would put the command's meaning back on this side of the bridge.
-   *
-   * What stays here is what only a browser has: change streams. They are
-   * emitted from the command and the result, and the command is not even
-   * decoded when nobody is watching.
-   */
-  async applyCommand(index, payload) {
-    const result = walApply(this, index, payload);
-    if (this._watchers.size) await this._emitApplied(payload, result);
-    return result;
-  }
-
-  /** The change event one applied command implies. Reads the command
-   * only to name the document; what HAPPENED comes from the result. */
-  async _emitApplied(payload, result) {
-    const cmd = decode(payload);
-    if (result.insertedId !== undefined) {
-      this._emitChange({
-        operationType: 'insert',
-        documentKey: { _id: result.insertedId },
-        fullDocument: cmd.doc
-      });
-      return;
-    }
-    if (result.deletedCount !== undefined) {
-      if (result.deletedCount) this._emitChange({ operationType: 'delete', documentKey: { _id: cmd.id } });
-      return;
-    }
-    if (!result.matchedCount) return;   // the document was already gone
-    const _id = cmd.id;
-    this._emitChange(cmd.update
-      // An update names its changes, not its outcome, so the full
-      // document has to be read back — exactly as updateOne does.
-      ? { operationType: 'update', documentKey: { _id }, fullDocument: await this.findOne({ _id }) }
-      : { operationType: 'replace', documentKey: { _id }, fullDocument: cmd.doc });
   }
 
   /**
@@ -3249,7 +2903,7 @@ for (const name of [
   'replaceOne', 'findOneAndReplace',
   'updateOne', 'findOneAndUpdate', 'updateMany',
   'countDocuments', 'distinct', 'bulkWrite', 'pruneExpired',
-  'appliedIndex', 'setAppliedIndex', 'applyCommand'
+  'appliedIndex', 'setAppliedIndex'
 ]) {
   const orig = Collection.prototype[name];
   Collection.prototype[name] = async function (...args) {
@@ -3496,73 +3150,6 @@ class Db {
     return this._catalog.toArray().map(({ key }) => key).filter((k) => k !== dbFormatKey());
   }
 
-  /**
-   * THE CATALOG CARRIES AN APPLIED INDEX OF ITS OWN, and a dropped
-   * collection is the whole reason it has to. The C twin is
-   * db_session.c's catalog_note_applied, and this is that fix on this
-   * side of the bridge -- the JS hosts drive their own applies (see
-   * WalDb._applyCommand) and so never reach it.
-   *
-   * Every other structure records the last log index applied to it in its
-   * own metadata, staged before the mutation so the mutation's commit
-   * persists both atomically (Collection.setAppliedIndex). That is exactly
-   * right until the mutation IS the deletion of the structure holding the
-   * record: appliedFloor() is a MAX over the collections that still exist,
-   * so dropping the collection carrying the highest index makes the floor
-   * go BACKWARDS -- by however far that collection was ahead.
-   *
-   * Harmless while the log still holds the entries in between, because
-   * replay is idempotent under each collection's own guard. Fatal once the
-   * log has been COMPACTED past them: the floor is what a restarting node
-   * resumes from (server/replica.c starts from it), the apply pump
-   * then asks the log for an entry at or below its base, and EntryLog
-   * refuses that by contract -- which reaches _pumpApply and halts the
-   * node. Replay being deterministic, it halts again on every later boot.
-   * Measured in C before this existed: a drop and a polite restart left a
-   * database that could not be opened again.
-   *
-   * The catalog is the one structure a drop cannot delete AND does write,
-   * so the record belongs here. All three DDL ops make the catalog's
-   * commit their decisive durable act -- createIndex writes it last,
-   * having built and attached; dropIndex and dropCollection write it and
-   * then remove files, so what a crash leaves behind is an orphan nothing
-   * references and the orphan sweep collects. In every case, a catalog
-   * commit means the entry was applied, which is exactly what may be
-   * recorded in it.
-   *
-   * ONLY for those three (WalDb._applyCommand's caller list). Recording an
-   * index the catalog's next commit would carry without that commit
-   * containing the entry's mutation would let the floor claim an entry
-   * whose effects are not durable -- a lost write, which is worse than the
-   * halt this fixes. Implicit collection creation on a first insert
-   * therefore does NOT note, though it writes the catalog too.
-   */
-  async noteApplied(index) {
-    if (!this.isOpen || !index) return;
-    // The setter refuses a decrease and the value is sticky. A replay that
-    // re-offers an index at or below what is already recorded is the guard
-    // working, not an error to fail the apply with.
-    if (index <= this._catalog.appliedIndex()) return;
-    this._catalog.setAppliedIndex(index);
-  }
-
-  /**
-   * This database's replay floor: the highest log index it has applied.
-   * Apply is strictly ordered, so the max over its structures is the
-   * applied prefix (dbs_applied_floor in engine/src/db_session.c).
-   *
-   * THE CATALOG COUNTS TOO, and it is the only term here that a
-   * dropCollection cannot take away with it -- see noteApplied for what
-   * leaving it out costs.
-   */
-  async appliedFloor() {
-    let floor = this._catalog ? this._catalog.appliedIndex() : 0;
-    for (const name of await this.listCollections()) {
-      floor = Math.max(floor, await (await this.collection(name)).appliedIndex());
-    }
-    return floor;
-  }
-
   async dropCollection(name) {
     checkCollectionName(name); // also shields the reserved format stamp
     const entry = this._catalog.search(name);
@@ -3789,24 +3376,8 @@ export {
   applyDelta,
   MemoryStorageProvider,
   OPFSStorageProvider,
-  resolveCurrentDate,
-  isDeterministicError,
-  runBulkWrite,
-  ttlFilters,
-  // The WAL command grammar (db_wal.h). src/db-wal.js plans through
-  // walPlan and dispatches on WAL_OP, so the opcode spellings live in C
-  // and nowhere else.
-  toId,
-  walPlan,
-  walParse,
-  walIsDocument,
-  WAL_OP,
-  WAL_REQ,
-  WAL_PLAN,
   // File naming and the format stamp (db_names.h). Exported so no other
-  // layer has to restate the convention -- src/db-wal.js carried its own
-  // copy of the catalog name and the orphan-sweep pattern, with a comment
-  // saying so.
+  // layer has to restate the convention.
   dbCatalogFile,
   // Exported so a host provider can compose its own platform rules on top
   // of the format-level ones rather than restating them (src/db-node.js).

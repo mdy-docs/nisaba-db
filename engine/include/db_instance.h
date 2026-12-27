@@ -275,8 +275,7 @@ int dbi_entry_is_db_drop(const uint8_t *payload, uint32_t len);
  * because "which database" is not part of what a command MEANS to a
  * collection -- it is addressing. Keeping them apart is what lets
  * db_wal.h's grammar stay exactly what it is, and what lets a command
- * built by a host whose log is per-database (src/db-wal.js) still be the
- * same bytes.
+ * be the same bytes whichever database it is for.
  *
  * One entry carries no command at all, because its act is about a
  * database rather than for one:

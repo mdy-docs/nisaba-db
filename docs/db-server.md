@@ -1191,10 +1191,7 @@ replicated equality-index build is one `indexBegin` entry and N
 - Text and geo indexes stay monolithic: their structures have no cheap
   absence test, and if-absent adds are what make a chunk re-runnable.
   The unreplicated server does too — no loop to starve, no log.
-- The JS hosts apply staged entries through the same C
-  (`Collection.indexBegin/indexChunk`, db-wal.js), so a server log
-  replays anywhere. A single-copy JS host skips the replay guard
-  (convergent — see the code comment) and has NO resumer: a mid-build
+- A Node or browser host has NO resumer: a mid-build
   artifact opened there keeps the build parked, maintained and
   invisible, until a server finishes it.
 
@@ -1481,20 +1478,6 @@ this.
   the live files) remains only as the backstop for an instance with no
   generation at the base at all.
 
-  **Both halves exist twice**, because the JavaScript hosts reach neither of
-  the C ones. `dbs_apply` is where the catalog gets its record and
-  `restore_if_unusable` is `server/replica.c`'s, and `src/db-wal.js` drives
-  its own applies through the collection API instead — so a JS-hosted
-  database halted on exactly the same drop, with `Argument out of range
-  (getBatch)` where C says `-37` (measured: instance floor 2 against a log
-  base of 6). `Db.noteApplied`/`Db.appliedFloor` are the catalog's record on
-  that side, `WalDb._applyCommand` notes the same three DDL ops, and
-  `generationCanRescue` is the restore trigger for both instance openers,
-  with the same two guards and the same recurring cost. Pinned by
-  *a drop the log has outrun* (`db.replicated.test.js`), *a dropped database
-  the log has outrun* (`db.replicated-instance.test.js`), and the floor's own
-  semantics in `db.applied-index.test.js`.
-
   **A committed entry is not necessarily a present one.** The commit index is
   knowledge about the cluster; the log is what has physically arrived. They
   agree on a member whose log only grows, and an install makes them differ —
@@ -1542,11 +1525,7 @@ this.
   that does not cover the log* (a doctored partial mark still restores —
   removing both guards fails exactly this test), and the interrupted-restore
   spread (a crash before the catch-up store leaves no mark, so the restore
-  correctly runs again). The JS instance opener has the same mark with a
-  sharper write moment — `connectWalInstance` replays synchronously at
-  open, so a rescued open marks the whole log the instant it is true
-  (*rescues ONCE*, `db.wal-instance.test.js`); the replicated JS opener
-  honors a mark and never writes one, its pump being asynchronous.
+  correctly runs again).
 - **A member with no history does not found a cluster that already
   exists.** Emptying a member's directory is not a crash Raft tolerates: a
   crash keeps the log, the term and the vote, and a wipe takes all three and

@@ -48,12 +48,8 @@ import path from 'node:path';
 import { ServerError, decode } from './db-server-client.js';
 
 /**
- * The canonical snapshot prefix: the C server's REPLICA_SNAP_PREFIX and
- * the JS WAL host's SNAP_PREFIX, verbatim ("One snapshot, two hosts",
- * docs/s3-backup.md). Spelled here rather than imported because
- * importing db-wal.js loads the WASM engine, and this process's whole
- * claim is that it has none; the tripwire test pins all three
- * spellings together.
+ * The canonical snapshot prefix: the C server's REPLICA_SNAP_PREFIX,
+ * verbatim. The backup suite pins the two spellings together.
  */
 export const SNAP_PREFIX = '__snap__';
 
@@ -446,9 +442,8 @@ export async function restoreFromS3({ s3, instance, into, gen = null, log = () =
 
 /**
  * Ship a generation straight from a DIRECTORY (docs/s3-backup.md step
- * 7): the path for a member with no client wire to ask -- a JS-hosted
- * instance (connectWalInstance), or a
- * stopped server's root. The generation is immutable once committed, so
+ * 7): the path for a member with no client wire to ask: a stopped server's
+ * root. The generation is immutable once committed, so
  * reading it beside a live owner is safe for the same reason the wire
  * ops are; the LIVE files are never touched. The newest generation
  * whose manifest validates is the one shipped -- a torn newest falls

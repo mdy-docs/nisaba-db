@@ -6,17 +6,14 @@
  * is a sweep the host triggers (Collection.pruneExpired), which deletes
  * every document whose indexed Date is older than the cutoff.
  *
- * Two decisions live in that sentence, and both were duplicated verbatim
- * in JavaScript -- once in src/nisaba-wasm.js and once in src/db-wal.js,
- * whose own header comment notes "pruneExpired's TTL cutoffs become
- * concrete Dates inside ordinary logged deletes":
+ * Two decisions live in that sentence:
  *
  *   1. the cutoff arithmetic (now - expireAfterSeconds seconds), and
  *   2. the filter shape it produces ({field: {$lt: <Date cutoff>}}).
  *
  * Both are here now. The two hosts still differ in what they DO with the
- * filter -- the plain collection deletes directly, the WAL logs a delete
- * command first -- which is a real difference and stays theirs. This is
+ * filter -- the plain collection deletes directly, a server with a log logs a
+ * delete command first -- which is a real difference and stays theirs. This is
  * the "plan in C, log in JS, apply in C" split the later phases build on,
  * in its smallest form.
  *

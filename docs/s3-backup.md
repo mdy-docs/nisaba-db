@@ -94,30 +94,30 @@ database in the root** through one boundary. Facts the design leans on:
   recommendation, not a workaround. A log-less server's options remain
   stop-and-copy or the logical `dump`.
 
-## One snapshot, two hosts
+## What a generation is
 
-A generation is the same artifact whether the member that wrote it is
-the pure C server or the C/WASM engine hosted in Node — a requirement,
-delivered:
+One root, many databases, one log whose entries carry the `{d, c}`
+envelope, and generations whose live names are `"db/file"`. The files are
+named `__snap__-<gen>-<role>.bj` (`REPLICA_SNAP_PREFIX`; a test pins the
+agent's spelling to it), and the manifest's per-file `size`/`crc` is the
+integrity contract.
 
-- **The store is one implementation**: the JS `SnapshotStore` is C's
-  `snapstore.h` compiled to WASM, so manifest encoding, the CRC commit
-  rule, and the `sst_check_files` verify rule cannot disagree.
-- **The prefix is one spelling**: `__snap__`, the C server's
-  `REPLICA_SNAP_PREFIX`, adopted by the JS WAL host (`db-wal.js`
-  migrates a legacy `__snap`-prefixed root whole at open, through the
-  store's own install machinery) and pinned by tripwire tests in three
-  places.
-- **The scope is the instance**: `src/db-wal-instance.js` is
-  `db_instance.h` spoken by JavaScript — one root, many databases, one log whose entries carry
-  the `{d, c}` envelope, generations with `"db/file"` live names.
-  Cross-host tests prove a C server serves (and replays) a JS-written
-  root and vice versa (`test/db.wal-instance.test.js`).
-- **How generation files are produced stays divergent, on purpose**:
-  C keeps the live files' own bytes, the JS host compacts structures into the
-  generation. Identity means same naming, schema, scope, and mutual
-  adoptability — not byte-equal files; the manifest's per-file
-  `size`/`crc` is the integrity contract either way.
+`nisaba-server` is the one host that writes them. There was a second, in
+Node (`nisaba/wal` and `nisaba/wal-instance`), and it has been removed. Its
+instance roots are this same shape, so a server opens one and replays its
+log. A single-database `nisaba/wal` root is not: see
+[Coming from `nisaba/wal`](#coming-from-nisabawal).
+
+## Coming from `nisaba/wal`
+
+- **`connectWalInstance`**: run `nisaba-server --raft 1` in the directory.
+- **`connectWal`**: its log held one database's commands, which a server does
+  not read. Open it once with the version that wrote it and close it, which
+  leaves every logged write in the database's own files. After that, `connect`
+  opens the directory without a log. To put the data in a server, copy the
+  documents into one through its client. Do not move the files under a
+  server started with `--raft`: they record log positions its new log has not
+  reached, and its writes wait until it has.
 
 ## The wire ops
 
@@ -209,8 +209,7 @@ a half-pruned generation reads as absent, never as intact.
   has a clock, because the server deliberately does not.
 - `restore` — below.
 
-**A member with no client wire** — a JS-hosted instance
-(`connectWalInstance`), or any stopped
+**A member with no client wire** — any stopped
 server's root — ships with `shipGenerationFromDir` (module API):
 straight from the directory, newest manifest that *validates* (a torn
 newest falls back to its predecessor, the store's own adoption rule),
@@ -239,13 +238,6 @@ The restored process is a **new cluster of one**; grow it with
 refused by design, not by code: if a cluster is alive it needs no S3,
 and a rewound member beside a live majority is how split brain is
 manufactured.
-
-A backup restores into **either host**: into a C server as above, or
-into a JS-hosted instance via `restoreFromS3` →
-`restoreLatestInstanceSnapshot` → `connectWalInstance`. Both
-directions of the full round trip — backed up from a C member,
-restored into a JS host, and the reverse — are tested on every run
-(`test/db.backup.test.js`, "one artifact, three hands").
 
 ## Against real AWS, as opposed to MinIO
 
@@ -342,10 +334,8 @@ Built in the order the plan set, each step tested before the next
 
 1. **Canonical prefix** — JS `SNAP_PREFIX` flipped to the C server's
    `__snap__`; legacy roots adopted whole at open; tripwire pins the
-   spellings (`test/db.wal-snapshot.test.js`).
-2. **The instance layer in the Node host** — `nisaba/wal-instance`;
-   cross-host roots (`test/db.wal-instance.test.js`). It had a replicated
-   half too, retired with the Node cluster host ([`clustering.md`](clustering.md)).
+   spellings (`test/db.backup.test.js`).
+2. **The instance layer in the Node host** — retired, with that host.
 3. **The wire ops** — `snapshot`/`latestSnapshot`/`readSnapshotFile`,
    kinds, refusal codes, client methods; native and wasip2
    (`test/db.server.test.js`).
@@ -360,8 +350,8 @@ Built in the order the plan set, each step tested before the next
    interrupted-restore shape swept, the manifest byte-identity that
    forced `manifest: true` onto the wire and the agent's facts into
    object metadata.
-7. **The cross-host round trip** — both directions, plus
-   `shipGenerationFromDir`.
+7. **Shipping from a directory** — `shipGenerationFromDir`. The cross-host
+   round trip built with it went with the Node host.
 
 Two real defects were found by this work and fixed where they lived:
 the `encoding-type=url` listing dialect (`+` is a space) in the S3

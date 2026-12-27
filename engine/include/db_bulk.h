@@ -4,10 +4,7 @@
  * bulkWrite itself is orchestration over a collection's own already-atomic
  * methods (docs/db-api.md: "no new C-level transaction logic is needed"),
  * and orchestration over async methods is JavaScript's job. So the loop
- * stays there -- deliberately, and it is now ONE loop shared by both
- * collection implementations rather than the two near-identical copies
- * that src/db-wal.js's own comment described as "Same loop as the inner
- * bulkWrite (src/nisaba-wasm.js)".
+ * stays there (src/nisaba-wasm.js), deliberately.
  *
  * What is NOT orchestration is the grammar: which operation names exist,
  * and which fields each one requires. That is a rule about what the

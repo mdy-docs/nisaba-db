@@ -202,7 +202,7 @@ jobs:
         run: |
           npx vitest run test/db.concurrency.test.js test/db.server.test.js \
                         test/db.http-front.test.js test/db.http-client.test.js \
-                        test/db.membership.test.js
+                        test/db.membership.test.js test/db.snapshot.test.js
       # Randomized, seeded, and it asserts CONTENT: a file closed under a
       # reader means a pread on a recycled descriptor, which returns
       # another file's bytes with no error at all. A run that only

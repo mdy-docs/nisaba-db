@@ -344,7 +344,15 @@ elog *rn_log(const raft_node *n);
  * than being streamed half-way: the bound exists so the chunk walk can
  * work over a fixed array, and a server that quietly sent part of a
  * snapshot would be worse than one that says it cannot. */
-#define RN_MAX_SNAP_FILES 256
+#define RN_MAX_SNAP_FILES 4096
+
+/*
+ * A generation number the host is using for a snapshot it has begun and not
+ * committed, or 0 when it has none. The store hands out the next number by
+ * what has committed, so without this an install that arrives meanwhile
+ * would be staged under the same names.
+ */
+void rn_hold_gen(raft_node *n, uint64_t gen);
 
 /*
  * Adopt a member set: a binjson ARRAY of records ({ id, voting? }), the

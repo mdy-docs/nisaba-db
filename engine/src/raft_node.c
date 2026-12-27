@@ -144,6 +144,7 @@ struct raft_node {
     dbuf     snap_manifest;    /* exactly what goes on the wire          */
     uint64_t snap_sizes[RN_MAX_SNAP_FILES];
     uint32_t snap_nfiles;
+    uint64_t held_gen;         /* the host's own snapshot under way, or 0 */
 
     /*
      * An install being STAGED into a new generation. The leader's
@@ -1250,6 +1251,11 @@ static int append_name(void *vctx, uint32_t i, const uint8_t *el, size_t el_len)
     return e;
 }
 
+static uint64_t staging_gen(const raft_node *n) {
+    uint64_t gen = sst_next_gen(n->store);
+    return gen > n->held_gen ? gen : n->held_gen + 1;
+}
+
 int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out) {
     if (!n || !msg || !out) return BJ_ERR_STATE;
     if (!n->ns || !n->store) return BJ_OK;      /* this node will refuse it */
@@ -1264,7 +1270,7 @@ int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out) {
         /* A manifest supersedes whatever was staged, so the generation
          * is the next one -- computed here and again in the handler,
          * from the same store, which is why they agree. */
-        gen = sst_next_gen(n->store);
+        gen = staging_gen(n);
         name_ctx c = { n, gen, out };
         e = manifest_files(in.manifest, in.manifest_len, append_name, &c);
         if (e) return e;
@@ -1293,6 +1299,8 @@ int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out) {
     }
     return e;
 }
+
+void rn_hold_gen(raft_node *n, uint64_t gen) { if (n) n->held_gen = gen; }
 
 int      rn_installing(const raft_node *n)       { return n && n->recv.active; }
 uint64_t rn_install_boundary(const raft_node *n) { return n ? n->recv.index : 0; }
@@ -1523,7 +1531,7 @@ static int handle_install(raft_node *n, uint64_t corr,
             e = dbuf_put(&n->recv.manifest, in.manifest, in.manifest_len);
         }
         if (!e) {
-            n->recv.gen = sst_next_gen(n->store);
+            n->recv.gen = staging_gen(n);
             name_ctx c = { n, n->recv.gen, NULL };
             e = manifest_files(in.manifest, in.manifest_len, create_staged, &c);
         }

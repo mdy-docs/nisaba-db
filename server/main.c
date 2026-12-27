@@ -125,6 +125,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#ifndef __wasi__
+#include <sys/resource.h>
+#endif
 #endif
 
 #include "db_session.h"
@@ -1399,7 +1402,21 @@ static int parse_election(const char *spec, int64_t *min_ms, int64_t *max_ms) {
     return 0;
 }
 
+/* A snapshot holds every database file open while it copies them, and the
+ * usual soft limit -- 256 on macOS, 1024 on Linux -- is fewer than a
+ * snapshot may have. Best effort: short of it, that snapshot fails and says so. */
+static void raise_file_limit(void) {
+#ifndef __wasi__
+    struct rlimit rl;
+    const rlim_t want = 10240;
+    if (getrlimit(RLIMIT_NOFILE, &rl) || rl.rlim_cur >= want) return;
+    rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > want ? want : rl.rlim_max;
+    (void)setrlimit(RLIMIT_NOFILE, &rl);
+#endif
+}
+
 int main(int argc, char **argv) {
+    raise_file_limit();
     int use_stdio = 0;
     int port = DEFAULT_PORT;
     int max_clients = MAX_CLIENTS;

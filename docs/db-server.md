@@ -1526,6 +1526,24 @@ this.
   removing both guards fails exactly this test), and the interrupted-restore
   spread (a crash before the catch-up store leaves no mark, so the restore
   correctly runs again).
+- **Files ahead of the log mean the log is lost.** Nothing is applied before
+  it is logged, so it was deleted, or the files were moved here without it. A
+  new log numbers from 1, and an entry at or below what the files record is
+  taken for applied: writes were logged, committed, never performed and never
+  answered, and with an older generation still there the files were rolled
+  back to it. `reconcile_lost_log` settles it before anything is served:
+  - **the only member, and no writes in the log**: a fresh log starts where
+    the files are, and a generation is taken soon after, whatever
+    `--snapshot-entries` says, because a joiner cannot be served from a log
+    that does not reach the beginning;
+  - **the only member, and writes in the log**: it refuses to start, because
+    this is some other log and dropping its writes is not the server's
+    decision. The message names the file to move out;
+  - **one of several members**: it refuses to start, because the others hold
+    the log and nothing can check what these files are. Empty the directory
+    and join again.
+
+  Pinned in `db.server.test.js`'s *databases ahead of their log*.
 - **A member with no history does not found a cluster that already
   exists.** Emptying a member's directory is not a crash Raft tolerates: a
   crash keeps the log, the term and the vote, and a wipe takes all three and

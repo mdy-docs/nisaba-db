@@ -146,8 +146,8 @@ Now the replication roadmap. Having read the new primitives' contracts, here's t
 500 seeds in CI) plays random schedules against the C Raft node, its log and
 its snapshot store: delay, loss, duplication, partitions, crashes and torn
 writes, compaction, membership changes. `--sim-seed N` replays one seed with
-a trace. The host's half (`server/replica.c`) is restated in the simulator,
-not run, so a rule changed there has to be changed in both.
+a trace. It runs the server's own snapshot copier. The rest of the host's half
+(`server/replica.c`) is restated, not run, so a rule changed there has to be changed in both.
 
 It found these, all fixed. The first three were also reproduced on the real
 server, and `test/db.membership.test.js` holds them there.
@@ -179,9 +179,25 @@ Its next snapshot records the set.
 
 ## What a snapshot still costs
 
-It no longer holds the server up, and may have 4096 files. Each one still
-copies every byte of every database, however little has changed; and a member
-adopting an install still copies all of it with its loop stopped.
+It no longer holds the server up, may have 4096 files, and writes only what is
+new: the last snapshot's copy of a file is given a second name (a hard link)
+and what has been appended since goes on the end of it (`server/snapcopy.h`).
+The format is as it was, whole files with whole checksums, so older servers,
+the JavaScript host and backups read one as they always did.
+
+- A file is written whole when there is nothing to share: the first time, after
+  a compaction, or where the filesystem has no hard links.
+- The start of the file is compared before it is shared. Usually that is its
+  two ends; all of it the first time after a restart or an install, and every
+  seventeenth snapshot, which is what finds a copy that has gone bad on disk.
+- A crash mid-copy leaves the committed snapshot's files too long, and this
+  server cuts them back when it starts. **An older server, or the JavaScript
+  host, does not**: started first on such a directory it passes the snapshot
+  over and deletes it. The databases and the log are not affected, but start
+  this version once before changing to another.
+
+Still to do: a member adopting an install copies all of it with its loop
+stopped, and an install or a backup still sends every byte.
 
 ## Standing debt
 

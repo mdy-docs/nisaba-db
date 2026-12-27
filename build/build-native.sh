@@ -89,7 +89,8 @@ else
   # dbi_root), and it is here rather than stubbed so the instance tests
   # exercise the REAL openat/readdir/unlinkat implementation under
   # ASan/UBSan -- a stand-in would have proved the test's own code.
-  SOURCES+=(server/root.c test/native/memfs.c test/native/nscheck.c test/native/main.c)
+  # instns.c and snapcopy.c likewise: links are the filesystem's to prove.
+  SOURCES+=(server/root.c server/instns.c server/snapcopy.c test/native/memfs.c test/native/nscheck.c test/native/main.c)
 fi
 
 LIBS=()

@@ -71,7 +71,7 @@ op) writes a **generation**: every live database file streamed into an
 immutable, CRC-manifested copy, stamped with the log boundary —
 
 ```
-__snap__-<gen>-f0.bj …          one per live file, byte-copied, CRC'd
+__snap__-<gen>-f0.bj …          one per live file, its bytes, CRC'd
 __snap__-<gen>.manifest.bj      binjson + CRC-32 trailer, written LAST
 ```
 
@@ -117,7 +117,7 @@ delivered, and what makes a mixed C/Node cluster a deployment choice:
   installs in both directions (`test/db.wal-instance.test.js`,
   `test/db.replicated-instance.test.js`).
 - **How generation files are produced stays divergent, on purpose**:
-  C byte-copies live files, the JS host compacts structures into the
+  C keeps the live files' own bytes, the JS host compacts structures into the
   generation. Identity means same naming, schema, scope, and mutual
   adoptability — not byte-equal files; the manifest's per-file
   `size`/`crc` is the integrity contract either way.

@@ -23,15 +23,13 @@
  *
  * REPLICATION FOLLOWS THE INSTANCE, NOT THE DATABASE — one log, one
  * leader, one member set (db_instance.h says why, and what it costs:
- * one database's write rate is every database's). The replicated
- * instance (RaftNode over this log) is the second half of step 2 and is
- * not in this file yet; what is here is the storage shape both halves
- * share.
+ * one database's write rate is every database's). This host has the log
+ * and no cluster; nisaba-server is the one that replicates it.
  *
  * Raft entry types: a log written by a cluster member carries NOOP and
  * CONFIG entries between the commands (ENTRYLOG_TYPE). They are the
  * node's, not the database's — replay applies NORMAL entries only,
- * exactly as the apply pump does (src/raft.js).
+ * exactly as the apply pump does (server/replica.c).
  *
  * A ROOT THAT IS ITSELF A DATABASE IS REFUSED, the same check the C
  * server makes (root_holds_a_database, server/main.c): a directory
@@ -296,9 +294,9 @@ class WalInstance {
     return this._serialize(() => this._snapshotLocked());
   }
 
-  async _snapshotLocked(boundaryIndex = null, members = null) {
+  async _snapshotLocked() {
     const log = this._log;
-    const lastIncludedIndex = boundaryIndex ?? log.lastIndex;
+    const lastIncludedIndex = log.lastIndex;
     const lastIncludedTerm = log.termAt(lastIncludedIndex);
 
     const tx = await this._store.begin();
@@ -331,7 +329,7 @@ class WalInstance {
           }
         }
       }
-      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: members ? { live, members } : { live } });
+      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: { live } });
     } catch (err) {
       await tx.abort();
       throw err;

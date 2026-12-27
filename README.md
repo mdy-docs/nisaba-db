@@ -71,7 +71,7 @@ server/       The C server process: server/main.c and friends over the
               targets, and the engine cannot tell which.
 src/          ALL the JavaScript, single source of truth: the WASM driver
               (nisaba-wasm.js), storage providers, the TCP client, the
-              HTTP front end and its browser client, replication hosts,
+              HTTP front end and its browser client,
               the S3 backup agent.
 bin/          The JS entry points: db, db-http.
 build/        The build scripts (build-wasm/-native/-server.sh over

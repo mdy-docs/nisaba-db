@@ -1,18 +1,9 @@
 /*
  * raft_core.h — the Raft rules that decide safety, as pure functions.
  *
- * src/raft.js is a deterministic state machine already: it never reads a
- * clock or a random source (both injected), never owns a socket, and its
- * two most important RPC handlers are synchronous because every EntryLog
- * operation is. What it is NOT is reachable from a host without a
- * JavaScript runtime -- and it is the last thing standing between this
- * codebase and a Node-free server binary.
- *
- * This file is the first half of moving it: every rule whose violation is
- * a CONSENSUS bug, extracted as a function of its arguments and nothing
- * else. Not the orchestration -- who to call, when to retry, how to
- * settle a promise -- which is still the host's and moves next. Just the
- * decisions:
+ * Every rule whose violation is a CONSENSUS bug, as a function of its
+ * arguments and nothing else. Not the orchestration -- who to call, when to
+ * retry -- which is raft_node.h's. Just the decisions:
  *
  *   raft_decide_vote            §5.2, §5.4.1: who may become leader
  *   raft_decide_append          §5.3: the consistency check and its hint
@@ -26,7 +17,7 @@
  * WHY THESE, AND WHY AS PURE FUNCTIONS
  *
  * Each is a rule with a paper citation and a failure mode measured in
- * lost writes. Each is also, in JavaScript, a handful of lines tangled
+ * lost writes. Each is also, left in place, a handful of lines tangled
  * with the bookkeeping around it, which is exactly the shape that makes
  * a subtle divergence between two implementations invisible. Pulling
  * them out means the native core and the browser one cannot disagree

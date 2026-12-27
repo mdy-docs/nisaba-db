@@ -19,15 +19,10 @@ intention as though it were code.
 | 2 | Browser, many tabs, one owner | **Built.** Elected owner, others RPC to it |
 | 3 | CLI, open then close | **Built**, as Node + WASM. A native CLI does not exist |
 | 4 | One persistent server process | **Built**, speaking binjson frames over TCP. HTTP goes in front, in Node |
-| 5 | Several server processes, Raft | **Built in Node.** The C server cannot replicate — and now must |
+| 5 | Several server processes, Raft | **Built**, as shape 4's program with `--raft` |
 
-The single largest gap is that **4 and 5 are two different programs
-today**: shape 4 is `server/main.c`, a C process with no JavaScript in
-it; shape 5 is a Node process hosting the WASM engine. They share the
-engine and the format, not the executable.
-
-**Decided: they converge on the C server** — Raft moves into it, and
-HTTP goes in front of it as a separate Node process. See
+**4 and 5 are one program**, `nisaba-server`. HTTP goes in front of it as a
+separate Node process. See
 [Decisions](#decisions) at the end, which is what the rest of this
 document is here to justify.
 
@@ -50,13 +45,13 @@ Every shape is assembled from these. Nothing below is per-shape.
               │ wasm exports           │ dbs_handle         │ raft_node
    ┌──────────┴─────────┐   ┌──────────┴────────┐  ┌────────┴────────┐
    │ JS DRIVER          │   │ REQUEST GRAMMAR   │  │ RAFT HOST       │
-   │ src/nisaba-wasm.js│   │ engine/src/         │  │ src/raft.js     │
+   │ src/nisaba-wasm.js│   │ engine/src/         │  │ server/replica.c│
    │ Db · Collection ·  │   │   db_request.c    │  │ timers, socket, │
    │ ChangeStream       │   │   db_session.c    │  │ the outbox pump │
    │ + storage providers│   │ the op table over │  │                 │
    │ + plan/execute     │   │ binjson objects   │  │                 │
    └────────────────────┘   └───────────────────┘  └─────────────────┘
-        shapes 1, 2, 3, 5          shape 4              shape 5
+        shapes 1, 2, 3           shapes 4, 5            shape 5
 ```
 
 **Two drivers.** The same operation set exists twice: once as
@@ -140,7 +135,7 @@ and the half that is false is the interesting one.
 | Part | Lines | |
 | --- | ---: | --- |
 | `Db` + `Collection` — the driver | 1,804 | the subject of this audit |
-| Raft bindings (`RaftCore`, `raftDrive`, `raftMsg`) | ~550 | shape 5's, not shape 1's |
+| Raft bindings | ~550 | shape 5's, not shape 1's — since removed, with its Node host |
 | Codec, handle bridge, memory helpers | ~450 | forced: it is the WASM boundary |
 | Name/catalog/WAL/TTL bindings | ~480 | thin calls into C |
 | Providers, `ChangeStream`, errors, `Client` | ~650 | JS-shaped API surface |
@@ -337,17 +332,14 @@ writes, followers converging, failover when one dies.
         clients / gateway
 ```
 
-**Built — in Node.** Every piece exists and is tested:
+**Built**, in `nisaba-server`:
 
-| Piece | Where | Tests |
-| --- | --- | --- |
-| Raft state machine (roles, terms, timers, commit arithmetic, the two hot RPC handlers) | **C** — `engine/include/raft_node.h` | via the host |
-| Raft host (timers, sockets, the outbox pump) | `src/raft.js` | 26 |
-| Many groups in one process | `src/raft-host.js` | 12 |
-| Peer transport, TCP | `src/raft-transport-tcp.js` | 5 |
-| Peer transport, HTTP | `src/raft-transport-http.js` | 5 |
-| WAL + replicated commit engine | `src/db-wal.js`, `src/db-replicated.js` | 24 + 12 |
-| Status + SSE observability | `src/raft-monitor.js` | ✓ |
+| Piece | Where |
+| --- | --- |
+| Raft state machine (roles, terms, timers, commit arithmetic, the RPC handlers, snapshot installs) | `engine/include/raft_node.h` |
+| Its host: the log, the outbox pump, the apply pump, snapshots | `server/replica.c` |
+| Peer transport | `server/peers.c` |
+| Joining and leaving | `server/join.c` |
 
 Membership changes, join-via-any-node, learners that carry no quorum
 weight until they catch up, snapshot install with CRC-verified staging,
@@ -355,20 +347,13 @@ leader failover, restart catch-up, blank-member bootstrap — all
 implemented and tested. See [`clustering.md`](clustering.md) and
 [`replicaton-roadmap.md`](replicaton-roadmap.md) step 5.
 
-### The C server does this now
+`nisaba-server --raft ID --raft-port N --peer ID@HOST:PORT` is a cluster
+member: a log in the process, a node over it, and an apply pump — with the
+one real design change, that a write is PROPOSED rather than applied where
+it lands ([`db-server.md`](db-server.md)).
 
-`server/main.c` was written mentioning Raft zero times, and that is no
-longer where it stands. `nisaba-server --raft ID --raft-port N --peer
-ID@HOST:PORT` is a cluster member: a log in the process, a node over it,
-a peer transport speaking the same wire `src/raft-transport-tcp.js`
-does, and an apply pump — with the one real design change, that a write
-is PROPOSED rather than applied where it lands. Three of them elect a
-leader, replicate, survive the leader dying and catch a restarted member
-up, with no JavaScript in any of them
-([`db-server.md`](db-server.md)).
-
-So there are now two replicated deployments rather than one: **Node
-processes hosting the WASM engine**, and **C processes hosting nothing**.
+This was built twice, first in Node over the WASM engine. That host is gone
+([`clustering.md`](clustering.md) says why).
 
 **A native cluster can be grown and shrunk without restarting it**,
 which retired the brief for it. `nisaba-server --raft 4 --raft-port 9004
@@ -404,8 +389,7 @@ process.
 
 **Two of these are done and retired.** Completions in C: a proposal's
 fate — applied, and still yours — is decided in the node
-(`rn_await`/`rn_applied`/`RN_EFFECT_SETTLED`), and `src/raft.js` reads
-the answer rather than re-deriving the term rule.
+(`rn_await`/`rn_applied`/`RN_EFFECT_SETTLED`).
 
 **InstallSnapshot in C is done** and its brief is retired. All five Raft
 message kinds are the node's now: it serves an install, receives one,
@@ -424,9 +408,7 @@ were the reason this was blocked rather than merely unstarted:
 
 ### And it has no client-facing HTTP either
 
-`raft-transport-http.js` is **node-to-node**, not client-to-server. The
-monitor serves `GET /status` and an SSE `/events` stream, which is
-observability, not a data API. Client-facing HTTP is the Node front end
+The peer port is **node-to-node**, not client-to-server. Client-facing HTTP is the Node front end
 of [Decisions](#decisions) B, and it sits in front of a cluster exactly
 as it sits in front of a single server — it holds a socket to whichever
 member is the leader.
@@ -458,10 +440,8 @@ confirmed rather than speculative:
 4. ~~`steps/native-composition.md`~~ — **retired unbuilt**: it was a
    multi-tenant seat, and tenancy is not this repository's.
 
-What it makes secondary: `src/raft.js`, `src/raft-host.js`,
-`src/db-replicated.js` and the two peer transports remain correct,
-tested, and the reference implementation — but they stop being the road
-to production clustering and become the embedded-Node story.
+The Node host that came first was the reference for this, then a second copy
+of it to keep right, and has been removed.
 
 ### B. HTTP is a Node process in front ✅
 

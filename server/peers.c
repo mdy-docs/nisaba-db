@@ -23,16 +23,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* The 4-byte prefix, and the sanity cap src/raft-transport-tcp.js sets on
- * what may follow it: a frame is at most a snapshot chunk plus overhead.
- * Copied rather than chosen, because the two ends have to agree. */
+/* The 4-byte prefix, and a sanity cap on what may follow it: a frame is at
+ * most a snapshot chunk plus overhead. Every member has to agree on it. */
 #define PEER_HEADER    4
 #define PEER_FRAME_MAX (64u * 1024u * 1024u)
 
 /*
- * How long a request may go unanswered by a peer that ACCEPTED it --
- * src/raft-transport-tcp.js's requestTimeoutMs, for the same reason the
- * frame cap is. It is long because it is not the failure detector: a
+ * How long a request may go unanswered by a peer that ACCEPTED it. It is long because it is not the failure detector: a
  * peer that is down refuses the connection or resets it, and that fails
  * everything outstanding at once. This is only for a peer that took the
  * message and went quiet, which no shorter timer would diagnose better.
@@ -239,14 +236,8 @@ static int chan_put(chan *c, const uint8_t *body, size_t blen) {
  * A message rides in `env` (and in `value`) as OPAQUE BYTES -- binjson's
  * BINARY, not the message spliced in as a nested object.
  *
- * That is not a taste: it is what the other end does. src/raft.js hands
- * its transport an already-encoded message (`transport.call(peer,
- * bytes)`), so binjson tags it BINARY, and the receiving host passes it
- * straight to handleMessage(bytes) without ever decoding it. A nested
- * object would arrive there as a decoded object where bytes are
- * expected. It cost nothing while both ends were C -- they agreed with
- * each other -- and made the two hosts unable to share a cluster, which
- * is the entire reason this wire is a copy of that file's.
+ * The transport never has to know what a message is: it moves these bytes and
+ * the node at the other end reads them.
  */
 static int build_req(uint64_t corr, const uint8_t *env, uint32_t len, dbuf *out) {
     bj_builder *b = bj_builder_new();

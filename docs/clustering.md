@@ -1,21 +1,21 @@
 # Clustering: membership, addresses, join/leave
 
-How nisaba-db Raft groups grow, shrink, and find each other. The design
-goal is *"if you want more, add more"*: a new node needs three facts —
+How a nisaba-db cluster grows, shrinks, and finds its members. The design
+goal is *"if you want more, add more"*: a new member needs three facts —
 its id, its own listen address, and one seed address — and everything
-else flows through the replicated log. (Replication roadmap step 5d;
-the consensus layer itself is documented in `src/raft.js`.)
+else flows through the replicated log.
 
-**The native server does all of this too**, through flags rather than a
-JavaScript API: `--raft ID --raft-port N --join HOST:PORT` is the three
-facts, `--leave ID` is `leaveGroup`, and `server/replica.c` reads the
-member set back off the node exactly as `onConfig` does
-([`db-server.md`](db-server.md)). Every rule below is the same rule,
-because the decisions are the same `raft_node`'s — one implementation
-with two hosts around it. Where the two genuinely differ is the
-envelope: a native member hosts one group and wraps nothing, so
-`joinGroup(transport, null, …)` is how a Node member joins a native
-cluster.
+**A cluster is `nisaba-server` processes**, started with `--raft`. The
+flags and the wire are in [`db-server.md`](db-server.md); this is what they
+do and why. The decisions are `raft_node`'s (`engine/include/raft_node.h`)
+and `server/replica.c` carries them out.
+
+There used to be a second host for the same node, in JavaScript
+(`nisaba/raft`, `nisaba/replicated` and the modules around them), for a
+cluster of Node processes embedding the engine. It is gone: every rule about
+restarts, snapshots and joining had to be kept right twice. An application
+that embedded it runs `nisaba-server` beside itself and connects with
+`nisaba/server-client`.
 
 ## The one design rule: the log is the address book
 
@@ -27,96 +27,59 @@ payload is a list of **member records**:
              { id: 2, host: "10.0.0.2", port: 7001 }, ... ] }
 ```
 
-Not bare ids — records, with addresses. Every path by which a node can
-learn membership funnels through one method (`RaftNode._setMembers`),
-which fires the `onConfig` hook with the full record list:
+Not bare ids — records, with addresses. A member learns the set from one
+of four places, and they all end in the same call (`rn_set_members`):
 
-- **bootstrap** — the `peers` option at construction,
+- **bootstrap** — the `--peer` list on the command line,
 - **apply** — a CONFIG entry committing (the etcd convention: adopted
   when applied, one change in flight at a time, committed under the
   *old* quorum),
 - **restart** — the last CONFIG entry in the log known to have committed,
-  or the set its snapshot recorded, wins over the static `peers` (so a
+  or the set its snapshot recorded, wins over `--peer` (so a
   stale boot config cannot regress a cluster),
 - **snapshot install** — the leader's manifest carries the records, so
   a blank-disk member learns the whole cluster shape with its data.
 
-`RaftGroupHost.addGroup` chains `onConfig` to `transport.setPeer`, so
-**the peer table can never drift from the log** — there is no separate
-address book to administer, back up, or reconcile. Addresses are only
-ever added or updated by this sync, never removed: the transport is
-shared by every group on a host, and another group may still talk to a
-node one group dropped. Pruning dead addresses is host policy
-(`transport.removePeer`).
+The server's peer table is set from the same records, so **it can never
+drift from the log** — there is no separate address book to administer,
+back up, or reconcile.
 
 Extra fields on a member record ride through untouched. `voting: false`
 marks a **learner** — see below.
 
 ## Growing: join via any node
 
-A joiner knows *addresses*, not node ids — so both reference transports
-expose `callAddress(addr, envelope)` alongside the id-keyed `call`, and
-`join`/`leave` ride the ordinary transport as messages any member can
-receive. A non-leader's refusal includes the leader's id **and
-address** (it knows both from the records); the leader upserts the
-record via `changeMembership` and replies with the adopted member list
-once the CONFIG entry commits.
+A joiner knows *addresses*, not ids. Any member can be asked: one that is
+not the leader refuses with the leader's id **and address**, which it knows
+from the records, and the leader answers with the adopted member list once
+the CONFIG entry commits.
 
-The whole flow, using the `joinGroup` helper (`nisaba/raft-host`):
-
-```js
-import { RaftGroupHost, joinGroup } from "@mdy-docs/nisaba-db/raft-host";
-import { TcpRaftTransport } from "@mdy-docs/nisaba-db/raft-tcp";
-import { connectReplicated } from "@mdy-docs/nisaba-db/replicated";
-
-const host = new RaftGroupHost({ transport: null });
-const transport = new TcpRaftTransport({
-  listenPort: PORT, peers: {},
-  onMessage: (env) => host.handleEnvelope(env)
-});
-await transport.start();
-host._transport = transport;
-
-const me = { id: MY_ID, host: MY_HOST, port: PORT };
-const members = await joinGroup(transport, "tenant-1", me, {
-  seeds: [{ host: "10.0.0.1", port: 7001 }]   // any current member(s)
-});
-
-const rdb = await connectReplicated(provider, {
-  id: MY_ID, peers: members,                   // records, straight through
-  transport: host.groupTransport("tenant-1")
-});
-host.addGroup("tenant-1", rdb);                // syncs the peer table
-host.start();
+```sh
+nisaba-server --port 8100 --raft 4 --raft-port 9004 \
+              --join 127.0.0.1:9001 --join 127.0.0.1:9002
 ```
 
-What happens underneath: `joinGroup` tries each seed, follows the
-leader redirect, and retries through elections (`attempts`/`delayMs`
-options). Once the leader commits the CONFIG entry, every member's
-`onConfig` adds the newcomer's address; the leader starts replicating
+What happens underneath: the joiner tries each seed, follows the
+leader redirect, and retries through elections. Once the CONFIG entry
+commits, every member has the newcomer's address; the leader starts replicating
 to it immediately — ordinary AppendEntries if the log still reaches
 back far enough, an automatic full snapshot install if not. Failed or
 lost replies are safe: **re-joining with an identical record is
 idempotent** and appends nothing.
 
-**Bootstrapping the first node**: list *yourself, with your address*,
-in `peers` — `peers: [{ id: 1, host, port }]`. That puts your address
-into the first CONFIG entry a join creates, which is how the second
-joiner's redirect (and every later member) learns where you live.
+**Bootstrapping the first member**: start it with `--raft 1 --raft-port N`
+and no `--peer`. It is a cluster of one, and others join it.
 
 **Restarts need no join.** A node that has been a member boots from its
 own disk: the log's CONFIG entry, or the snapshot below it, restores ids
-and addresses (even with an empty bootstrap `peers`), and it rejoins
+and addresses (even with no `--peer`), and it rejoins
 replication as itself. Before either has reached it, `nisaba-server` goes
-by the set its join answered with, which it keeps in `__joined__.bj`. An
-embedded `RaftNode` has nowhere to keep that: until a joiner has caught up,
-its host must pass the set `joinGroup` returned as `peers` on a restart too,
-or it will take itself for a cluster of one.
+by the set its join answered with, which it keeps in `__joined__.bj`.
 
 **Replacing a dead node** is either flavor: boot a blank disk with the
 dead node's id (the leader detects the regression and snapshot-installs
-it — no membership change at all), or `leaveGroup` the dead id and
-`joinGroup` a fresh one.
+it — no membership change at all), or `--leave` the dead id and
+`--join` with a fresh one.
 
 ## Learners: join safely, vote when ready
 
@@ -144,33 +107,31 @@ ever widen the electorate with a replica proven current.
 
 Practical consequences:
 
-- The add-a-node timeline is: `joinGroup` → CONFIG(learner) commits
+- The add-a-node timeline is: `--join` → CONFIG(learner) commits
   under the old quorum → catch-up (AppendEntries or snapshot install)
   → CONFIG(voter) commits → full member. Both entries are visible in
-  the log; `node.voters` vs `node.members` shows the split at runtime.
+  the log.
 - A re-join of an existing member (address change, retry after a lost
   reply) keeps its current voting status — an established voter is not
   demoted by re-announcing itself.
-- An id-only `changeMembership([1,2,3,9])` inherits the known records,
-  flag included — you cannot accidentally promote a learner (or erase
-  an address) with a bare-id call. Explicit demotion is possible by
-  proposing a record with `voting: false`; a demoted leader steps down
-  when the entry applies.
+- A member set proposed by bare ids inherits the known records, flag
+  included (`raft_members_merge`): a learner cannot be promoted, or an
+  address erased, by leaving a field out.
 - The quorum-math caveat from the previous section is now closed: the
   brief thin-margin window no longer exists, because the newcomer only
   joins the electorate after it is provably caught up.
 
 ## Shrinking: leave
 
-```js
-await leaveGroup(transport, "tenant-1", 3, { seeds: [{ host, port }] });
+```sh
+nisaba-server --leave 3 --join 127.0.0.1:9001
 ```
 
 From the departing node itself (graceful decommission) or from an admin
 naming a dead node. The removed node steps down if it was leader, stops
 campaigning once it applies its own removal, and never disrupts the
 survivors even if it *doesn't* learn of the removal (a healthy leader
-refuses pre-votes — see `src/raft.js`). Removing an already-absent id
+refuses pre-votes). Removing an already-absent id
 is idempotent. Shut the process down afterwards; that part is yours.
 
 **Removing the leader** from a group of two is the one case with a trap in
@@ -184,49 +145,23 @@ what tells the others in a larger group.
 Shut the removed process down once the leave has reported success, not
 before: until then its vote may still be needed.
 
-## Observability: status and events
+## Watching one
 
-Two complementary surfaces, following the classic snapshot/timeline
-split (`nisaba/raft-monitor`):
+`ping` is answered by every member, whatever its role, and on a cluster it
+says what the member is: its role, the leader it knows, how far its log goes,
+how much has committed and how much it has applied
+([`db-server.md`](db-server.md)). Two fields are worth an alert if they stay
+set: `restoring`, while a snapshot from the leader is being put in place, and
+`voteHeld`, a member that came up with an empty log and is not voting until
+it has been caught up.
 
-```js
-import { RaftMonitor } from "@mdy-docs/nisaba-db/raft-monitor";
-const monitor = new RaftMonitor(host, { listenPort: 9001 });
-await monitor.start();
-```
-
-- **`GET /status`** — one-off JSON: every hosted group's role, term,
-  leader, log bounds, commit/apply positions, member records with
-  voting flags, and (on a leader) the per-peer replication view —
-  match index, lag, in-flight, needs-snapshot, reachable. What you
-  `curl node:9001/status | jq` when investigating, and what a poller
-  scrapes. Also available in-process: `node.status()`,
-  `host.status()`, `rdb.status()` (adds db facts).
-
-- **`GET /events`** — a live stream (Server-Sent Events; `curl -N`, or
-  `new EventSource(url)` in a browser). The first event on connect is a
-  full status snapshot, so consumers never race a separate fetch; after
-  that, every state TRANSITION arrives tagged with its group id:
-  elections and role changes, config adoptions, learner promotions,
-  snapshot installs (started/finished/failed, both sides),
-  edge-triggered peer reachability (one event per transition, not per
-  retry), quiesce/wake, conflict truncations — and the critical
-  **`halt`**, emitted when a state machine throws on a committed entry
-  and the node deliberately stops rather than diverge. If you page on
-  one event, page on that one.
-
-The monitor is a **separate server** from the cluster transport: TCP
-clusters get the same observability, and the debug port is firewalled
-independently. It is read-only and unauthenticated — it binds to
-loopback by default; widen consciously or front it with auth. The
-in-process hooks (`node.onEvent`, aggregated at `host.onEvent`) are
-the same stream, for piping into your own logging or metrics without
-HTTP.
+A member that cannot apply a committed entry stops rather than diverge, and
+says why on stderr.
 
 ## Semantics and honest caveats
 
-- **One change at a time.** A second `changeMembership` while one is in
-  flight is refused (`{ retry: true }` on the wire; `joinGroup`
+- **One change at a time.** A second change while one is in
+  flight is refused (`{ retry: true }` on the wire, and the joiner
   retries). This serialization is what makes single-server changes safe
   without joint consensus. A freshly elected leader refuses the same way
   until its term's first entry has applied, because the log it inherited
@@ -234,14 +169,10 @@ HTTP.
 - **Quorum math moves only at promotion.** A joiner is a learner until
   caught up, so adding a member never thins the failure margin; the
   electorate grows only when the promotion CONFIG entry applies.
-- **Full-set replacement, merge-protected.** CONFIG entries carry the
-  complete member list. `changeMembership([1,2,3,4])` with bare ids
-  inherits the known records, so addresses in the log can't be erased
-  by an id-only call.
+- **Full-set replacement.** CONFIG entries carry the complete member list.
 - **Addresses are as fresh as the last CONFIG entry.** A node that
   changes address rejoins with its new one (`join` upserts). Snapshot
   manifests carry the *current* set — exact whenever changes are
   committed and settled, which is the only time to snapshot anyway.
-- **Join is an ops action, not a hot path.** `callAddress` is a
-  one-shot unpooled request; steady-state traffic stays on the pooled
-  id-keyed `call`.
+- **Join is an ops action, not a hot path.** It is one call to an address,
+  on a connection of its own; steady-state traffic uses the peers' own.

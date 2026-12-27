@@ -39,8 +39,8 @@
  * file exists: a log entry gained an envelope saying which database its
  * command is for (dbi_apply), and that is the whole of the difference.
  *
- * The alternative was a log per database -- what src/raft-host.js does,
- * one WalDb = one log = one group. It is not this because its
+ * The alternative was a log per database: one log, one group, many groups
+ * in a process. It is not this because its
  * justification was tenancy, which is a layer above this repository, and
  * because it fights the shape at the top of this comment: one connection
  * holds many databases, and with leadership per database one socket

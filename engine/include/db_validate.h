@@ -53,7 +53,7 @@ extern "C" {
  * DIVERGENCE: this replica failed where others did not, so its apply
  * loop must stop rather than skip an entry and fork the state.
  *
- * src/db-replicated.js decided this with `err.name === 'Error' ||
+ * The JavaScript host this replaced decided it with `err.name === 'Error' ||
  * err.cause`, which rests consensus safety on a JavaScript runtime
  * detail: any code path throwing a plain Error for a perfectly
  * deterministic reason halted the cluster, and a typed error raised by

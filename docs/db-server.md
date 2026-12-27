@@ -354,33 +354,14 @@ tomorrow rather than re-created.
 — there is no poll loop there to serve peers with, and `wasm32-wasip1`
 has no `socket()` at all.
 
-The peer wire is `src/raft-transport-tcp.js`'s: a 4-byte little-endian
+The peer wire (`server/peers.h`) is a 4-byte little-endian
 length, then a binjson `{ t: "req"|"res", id, env|value|error }`, with
 `id` the sender's correlation id echoed back. The client port and the
 peer port are separate listeners and separate grammars.
 
 `env` (and a reply's `value`) carries the message as **opaque bytes** —
-binjson BINARY, not the message spliced in as a nested object. That is
-what the other end does: `src/raft.js` hands its transport an
-already-encoded message, and the receiving host passes it to
-`handleMessage(bytes)` without ever decoding it.
-
-**A member running in Node can sit in this cluster**, and
-`test/db.server.test.js` proves it: two C members and one `RaftNode` over
-`src/raft-transport-tcp.js`, electing, replicating, and — with one C
-member stopped — unable to commit anything without the Node member's
-vote and acks. It can JOIN one too, with `joinGroup(transport, null, …)`
-from `src/raft-host.js`; the `null` is the group id, because a native
-member hosts one group and wraps no `{ group, msg }` envelope around
-anything.
-
-What that does and does not show is worth stating. The Node member's
-`RaftNode` wraps `RaftCore`, which is the SAME C `raft_node` compiled to
-WASM, so this is not two implementations of Raft agreeing; it is one
-implementation with two hosts around it, and the only thing that differs
-is the transport. Which is exactly where they HAD drifted: C spliced the
-message into `env` as a nested object, C-to-C agreed with itself, and no
-C-only test could ever have noticed.
+binjson BINARY, not the message spliced in as a nested object. The
+transport never has to know what a message is.
 
 ## Databases
 

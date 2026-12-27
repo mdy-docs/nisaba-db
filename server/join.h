@@ -20,8 +20,7 @@
  *   leaderAddress ask THAT address instead, and keep asking it
  *
  * Reading those must not become a second opinion about what they mean.
- * src/raft-host.js's seedRequest is the same loop over the same four
- * shapes, and the two are meant to stay recognisably one rule.
+ * The leader built the answer; this follows it.
  *
  * IT BLOCKS, and that is why it is a separate file from the server: it
  * runs before the poll loop exists, in a process that has nothing to do
@@ -31,8 +30,6 @@
  * A SEED IS A DIRECT ADDRESS. A load balancer in front of a member
  * breaks node identity -- the reply to a join has to come from the node
  * that parked it, and a redirect names a member rather than a service.
- * src/raft-transport-http.js documents the same rule for the same
- * reason.
  */
 #ifndef NISABA_SERVER_JOIN_H
 #define NISABA_SERVER_JOIN_H

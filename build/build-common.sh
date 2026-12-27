@@ -274,8 +274,8 @@ warn_unpinned_wasmtime() {
 #     own translation unit and native callers (e.g. test/smoke.c) share
 #     one declaration". The native build NEEDS it; engine/src/regex.c
 #     includes regex_wasm.h and calls straight into it. This repo's own
-#     portable flat-ABI shims (db_wal_wasm.c, raft_core/drive/msg_wasm.c)
-#     live in engine/src for the same reason: every target compiles them.
+#     portable flat-ABI shim (db_wal_wasm.c) lives in engine/src for the
+#     same reason: every target compiles it.
 #   - src/hostio.c matches no glob at all, but is the single file that
 #     hard-codes the EM_JS bridge, and is exactly what a native host
 #     replaces with its own bj_io (see its own comment, and

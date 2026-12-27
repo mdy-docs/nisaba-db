@@ -2,21 +2,9 @@
  * raft_msg.h — the Raft wire grammar, and the two RPC handlers that run
  * entirely in C.
  *
- * Phase 7a moved the RULES (raft_core.h) but left src/raft.js holding the
- * handlers around them: decode the message, gather state, ask C, carry
- * out the answer, build a reply. That left two things wrong.
- *
- * The message grammar was still JavaScript's. Every transport decodes an
- * envelope and hands the node an object, so what a Raft message IS lived
- * in the reader of each field rather than anywhere nameable -- and a
- * native host would have needed its own second opinion.
- *
- * And the entries went across the bridge TWICE. They arrive binjson-
- * encoded on the wire, get decoded so JavaScript can pass them along,
- * then get re-encoded to reach the conflict rule. That is the whole
- * AppendEntries payload, on the replication hot path, for nothing.
- *
- * Both go away by giving C the raw bytes. rmsg_handle_request_vote and
+ * What a Raft message IS is written down here and nowhere else, and it is
+ * read from the bytes it arrived as: an AppendEntries is not decoded and
+ * encoded again on its way to the log. rmsg_handle_request_vote and
  * rmsg_handle_append_entries take the message exactly as it came off the
  * wire and return the reply exactly as it should go back. They own the
  * log too, so the persistence Raft demands -- the vote before the reply,

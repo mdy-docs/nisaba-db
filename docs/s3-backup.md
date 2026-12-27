@@ -98,7 +98,7 @@ database in the root** through one boundary. Facts the design leans on:
 
 A generation is the same artifact whether the member that wrote it is
 the pure C server or the C/WASM engine hosted in Node — a requirement,
-delivered, and what makes a mixed C/Node cluster a deployment choice:
+delivered:
 
 - **The store is one implementation**: the JS `SnapshotStore` is C's
   `snapstore.h` compiled to WASM, so manifest encoding, the CRC commit
@@ -108,14 +108,11 @@ delivered, and what makes a mixed C/Node cluster a deployment choice:
   migrates a legacy `__snap`-prefixed root whole at open, through the
   store's own install machinery) and pinned by tripwire tests in three
   places.
-- **The scope is the instance**: `src/db-wal-instance.js` and
-  `src/db-replicated-instance.js` are `db_instance.h` spoken by
-  JavaScript — one root, many databases, one log whose entries carry
+- **The scope is the instance**: `src/db-wal-instance.js` is
+  `db_instance.h` spoken by JavaScript — one root, many databases, one log whose entries carry
   the `{d, c}` envelope, generations with `"db/file"` live names.
   Cross-host tests prove a C server serves (and replays) a JS-written
-  root and vice versa, and a mixed cluster converges with snapshot
-  installs in both directions (`test/db.wal-instance.test.js`,
-  `test/db.replicated-instance.test.js`).
+  root and vice versa (`test/db.wal-instance.test.js`).
 - **How generation files are produced stays divergent, on purpose**:
   C keeps the live files' own bytes, the JS host compacts structures into the
   generation. Identity means same naming, schema, scope, and mutual
@@ -213,7 +210,7 @@ a half-pruned generation reads as absent, never as intact.
 - `restore` — below.
 
 **A member with no client wire** — a JS-hosted instance
-(`connectWalInstance`/`connectReplicatedInstance`), or any stopped
+(`connectWalInstance`), or any stopped
 server's root — ships with `shipGenerationFromDir` (module API):
 straight from the directory, newest manifest that *validates* (a torn
 newest falls back to its predecessor, the store's own adoption rule),
@@ -346,10 +343,9 @@ Built in the order the plan set, each step tested before the next
 1. **Canonical prefix** — JS `SNAP_PREFIX` flipped to the C server's
    `__snap__`; legacy roots adopted whole at open; tripwire pins the
    spellings (`test/db.wal-snapshot.test.js`).
-2. **The instance layer in the Node host** — `nisaba/wal-instance`,
-   `nisaba/replicated-instance`; cross-host roots and the mixed
-   C/Node cluster with installs both ways
-   (`test/db.wal-instance.test.js`, `test/db.replicated-instance.test.js`).
+2. **The instance layer in the Node host** — `nisaba/wal-instance`;
+   cross-host roots (`test/db.wal-instance.test.js`). It had a replicated
+   half too, retired with the Node cluster host ([`clustering.md`](clustering.md)).
 3. **The wire ops** — `snapshot`/`latestSnapshot`/`readSnapshotFile`,
    kinds, refusal codes, client methods; native and wasip2
    (`test/db.server.test.js`).

@@ -148,7 +148,9 @@ restart. A prune mid-transfer is therefore a clean retry, never a pin:
 a pinned generation is disk the operator cannot reclaim, held by a
 caller that may never come back. `snapshot` runs exactly what the
 `--snapshot-entries` trigger runs, refuses `-66` while an install is
-moving the state machine, and is idempotent at an unchanged boundary.
+moving the state machine, and is idempotent at an unchanged boundary. It
+is answered when the snapshot has committed, and the member serves everybody
+else in the meantime.
 
 ## The agent
 

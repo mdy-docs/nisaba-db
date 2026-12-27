@@ -839,6 +839,7 @@ const main = async () => {
       if (takeLeader) stats.leaderKills++;
 
       await bank(victim);
+      const left = await pingOf(victim);
       victim.proc.kill();
       await new Promise((r) => victim.proc.once('exit', r));
       victim.proc = null;
@@ -853,6 +854,20 @@ const main = async () => {
        * install, which is the one that only just left.
        */
       await new Promise((r) => setTimeout(r, 250 + Math.floor(rand() * 350)));
+      /*
+       * And until that has HAPPENED, rather than for as long as it usually
+       * takes. A snapshot is copied behind the writes, so the log keeps what
+       * was written meanwhile and the base follows at a distance: a member
+       * back too soon is caught up from the log, which is the better outcome
+       * and not the one this file is here to see. A few entries' grace for
+       * what the victim took between being asked and being killed.
+       */
+      for (let i = 0; left && i < 100 && !stop(); i++) {
+        const bases = await Promise.all(MEMBERS.filter((m) => m.proc)
+          .map(async (m) => (await pingOf(m))?.base ?? 0));
+        if (Math.max(...bases) > left.last + 16) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
       if (stop()) break;
       /*
        * WIPING IS OFF BY DEFAULT (--wipeShare 0) BECAUSE IT IS NOT A FAULT

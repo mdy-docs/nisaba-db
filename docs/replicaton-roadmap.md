@@ -177,6 +177,12 @@ members. A member restarted onto one goes by its `--peer` list if its log has
 no CONFIG entry either, and says so on stderr: pass `--peer` for that restart.
 Its next snapshot records the set.
 
+## What a snapshot still costs
+
+It no longer holds the server up, and may have 4096 files. Each one still
+copies every byte of every database, however little has changed; and a member
+adopting an install still copies all of it with its loop stopped.
+
 ## Standing debt
 
 None. The last one is paid:

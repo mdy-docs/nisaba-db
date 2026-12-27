@@ -334,7 +334,7 @@ typedef struct {
     readq      reads[8];
     /* A snapshot begun and not yet committed: what it is of, and when its
      * copy will have finished. Gone with the process. */
-    struct { uint64_t gen, at, term; int64_t due; dbuf files, config; } snap;
+    struct { uint64_t gen, at, term; int64_t due; dbuf files, config, names; } snap;
 } node;
 
 typedef enum { EV_MSG, EV_TIMEOUT, EV_PASS, EV_BOOT, EV_CLIENT, EV_ADMIN, EV_CHAOS, EV_HEAL_LINKS } ev_kind;
@@ -692,8 +692,15 @@ static void prune_logs(node *nd, uint64_t gen) {
 static void snap_drop(node *nd) {
     dbuf_free(&nd->snap.files);
     dbuf_free(&nd->snap.config);
+    dbuf_free(&nd->snap.names);
     memset(&nd->snap, 0, sizeof nd->snap);
     if (nd->n) rn_hold_gen(nd->n, 0);
+}
+
+/* One an install overtook: its files go by name, as the server's do. */
+static void snap_abandon(node *nd) {
+    remove_list(nd, &nd->snap.names);
+    snap_drop(nd);
 }
 
 /* server/replica.c's snap_begin: the files as they stand, and who the
@@ -717,12 +724,14 @@ static int snap_begin(world *w, node *nd) {
     bj_begin_object(cfg);
     bj_put_key(cfg, (const uint8_t *)"live", 4);
     bj_begin_array(cfg);
-    dbuf name = {0}, fbuf = {0}, cbuf = {0};
+    dbuf name = {0}, fbuf = {0}, cbuf = {0}, names = {0};
     for (int i = 0; i < 2; i++) {
         char role[3] = { 'f', (char)('0' + i), 0 };
         name.len = 0;
         if (!e) e = sst_data_name(nd->store, gen, role, 2, &name);
         if (!e) e = write_whole(nd, &name, rec, sizes[i]);
+        put(&names, name.data, name.len);
+        put(&names, "", 1);
         bj_begin_object(files);
         put_pair(files, "role", role, 2);
         put_pair(files, "name", (const char *)name.data, name.len);
@@ -746,8 +755,9 @@ static int snap_begin(world *w, node *nd) {
     take_built(files, &fbuf);
     take_built(cfg, &cbuf);
     dbuf_free(&name);
-    if (e) { dbuf_free(&fbuf); dbuf_free(&cbuf); return e; }
+    if (e) { dbuf_free(&fbuf); dbuf_free(&cbuf); dbuf_free(&names); return e; }
     nd->snap.gen = gen;
+    nd->snap.names = names;
     nd->snap.at = at;
     nd->snap.term = term;
     nd->snap.files = fbuf;
@@ -1236,7 +1246,7 @@ static void host_pass(world *w, node *nd) {
     int e = BJ_OK;
     const int overtaken = rn_adopt_pending(nd->n) || rn_installing(nd->n);
     if (nd->snap.gen && (overtaken || sst_latest_gen(nd->store) >= nd->snap.gen ||
-                         elog_base_index(rn_log(nd->n)) >= nd->snap.at)) snap_drop(nd);
+                         elog_base_index(rn_log(nd->n)) >= nd->snap.at)) snap_abandon(nd);
     if (nd->snap.gen ? w->now >= nd->snap.due
                      : !overtaken && w->p.snap_every &&
                        nd->applied - elog_base_index(rn_log(nd->n)) >= w->p.snap_every) {

@@ -323,6 +323,23 @@ uint64_t rn_install_boundary(const raft_node *n);
 int rn_adopt_plan(raft_node *n, dbuf *out);
 int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old);
 
+/*
+ * The other way round, for a host that would rather not stand still while a
+ * large snapshot is copied: the LOG now, and the files in its own time.
+ *
+ * The node stands at the boundary as soon as this returns: it takes entries,
+ * votes and commits, and the leader has nothing to send it twice. What does
+ * not is the state machine, so the host owes three things until its files
+ * are in place. It applies nothing. It has written down, durably and BEFORE
+ * calling this, that its files are not to be believed, so that a restart
+ * puts the generation back rather than trust them: the log no longer says
+ * so. And it holds this node back from standing for election
+ * (rn_hold_campaign), since a leader that can apply nothing can serve
+ * nothing.
+ */
+int  rn_adopt_log(raft_node *n, elog **old);
+void rn_hold_campaign(raft_node *n, int hold);
+
 /* Whether an install has committed and is waiting to be adopted, and the
  * boundary it will move this node to. A host that restarts mid-adoption
  * asks this after reopening. */

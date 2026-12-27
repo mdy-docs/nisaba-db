@@ -43,6 +43,11 @@ void instns_free(bj_ns *ns);
 int instns_link(bj_ns *ns, const char *from, uint32_t from_len,
                 const char *to, uint32_t to_len);
 
+/* Move a file onto another name, replacing what is there. Makes the directory
+ * it goes to, as BJ_NS_CREATE does. The NAMES are the caller's to sync. */
+int instns_rename(bj_ns *ns, const char *from, uint32_t from_len,
+                  const char *to, uint32_t to_len);
+
 /*
  * Which file a name stands for, so that a later one of the same name can be
  * told from it. The creation time is what makes it an identity: a number

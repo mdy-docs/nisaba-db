@@ -208,6 +208,7 @@ struct raft_node {
      * not vote or campaign until it holds something to vote WITH. See
      * rn_hold_vote_while_blank. */
     int      blank_hold;
+    int      stand_hold;    /* rn_hold_campaign */
     uint32_t voter_count; /* including self when self_voting             */
     /* The adopted set as raft_members_adopt normalized it: the member
      * RECORDS (ids, addresses, voting flags), the voter ids and the peer
@@ -315,6 +316,7 @@ _Static_assert(RN_MAX_EFF >= RN_MAX_PEERS * 3 + 8 + RN_MAX_AWAIT,
 /* ---- small helpers ------------------------------------------------------ */
 
 /* Answers everyone waiting on a membership change; see its definition. */
+static int stands_now(const raft_node *n);
 static void flush_pending(raft_node *n, int ok);
 static void lose_reads(raft_node *n);
 static void settle_all_lost(raft_node *n);
@@ -1895,11 +1897,18 @@ int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old) 
     }
     dbuf_free(&latest);
     if (e) return e;
+    return rn_adopt_log(n, old);
+}
+
+int rn_adopt_log(raft_node *n, elog **old) {
+    if (!n || !old) return BJ_ERR_STATE;
+    *old = NULL;
+    if (!n->adopt.pending || !n->ns || !n->store) return BJ_ERR_STATE;
 
     /* And the log, LAST. Until this line the node still describes the
      * state it had; after it, the one it was sent. */
     dbuf log_name = {0};
-    e = sst_log_name(n->store, n->adopt.gen, &log_name);
+    int e = sst_log_name(n->store, n->adopt.gen, &log_name);
     elog *fresh = NULL;
     bj_io io;
     memset(&io, 0, sizeof io);
@@ -2109,7 +2118,7 @@ int rn_tick(raft_node *n, int64_t now, double random01) {
     if (now >= n->election_deadline) {
         /* Pre-vote first: a straw poll persists nothing, so a node that
          * cannot win does not bump the term and disturb a live leader. */
-        if (!votes_now(n)) { arm_election(n, random01); return BJ_OK; }
+        if (!stands_now(n)) { arm_election(n, random01); return BJ_OK; }
         return start_election(n, 1, random01);
     }
     return BJ_OK;
@@ -2154,6 +2163,13 @@ void rn_wake(raft_node *n, int64_t now, double random01) {
 static int votes_now(const raft_node *n) {
     if (!n->self_voting) return 0;
     return !(n->blank_hold && elog_last_index(n->log) == 0);
+}
+
+/* And may it ask for one? Not while its host has no state to lead with. */
+static int stands_now(const raft_node *n) { return votes_now(n) && !n->stand_hold; }
+
+void rn_hold_campaign(raft_node *n, int hold) {
+    if (n) n->stand_hold = hold ? 1 : 0;
 }
 
 void rn_hold_vote_while_blank(raft_node *n, int hold) {
@@ -2425,7 +2441,7 @@ static int handle_timeout_now(raft_node *n, uint64_t peer, uint64_t corr,
     uint64_t term = 0;
     rmsg_term(msg, len, &term);
     int ok = term >= elog_current_term(n->log) &&
-             n->role != RAFT_LEADER && votes_now(n);
+             n->role != RAFT_LEADER && stands_now(n);
     int e = ok ? rn_campaign(n, random01) : BJ_OK;
     if (e) return e;
     dbuf r = {0};

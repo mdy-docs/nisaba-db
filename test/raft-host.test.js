@@ -426,6 +426,9 @@ describe('raft: membership changes (CONFIG entries)', () => {
     await until(sim, cluster, () => rawLeaders(cluster).length === 1);
     const leader = () => rawLeaders(cluster)[0];
     const removed = [...cluster.values()].find((m) => m.node.role !== 'leader');
+    // A leader takes no membership change until its term's first entry has
+    // applied; a settled write is proof that it has.
+    await settle(sim, cluster, leader().node.propose(kvSet('pre', 1)));
 
     const keep = [...cluster.keys()].filter((id) => id !== removed.node.id);
     const change = await settle(sim, cluster, leader().node.changeMembership(keep));

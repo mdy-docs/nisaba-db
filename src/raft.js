@@ -683,7 +683,9 @@ export class RaftNode {
    * 3, 4])` can never silently erase addresses the log already carries.
    * Leader-only; one change may be in flight at a time — commit it
    * before proposing the next (the single-server-change safety argument
-   * rests on changes serializing). The change takes effect on every node
+   * rests on changes serializing). A new leader refuses the same way until
+   * its term's first entry has applied, since its log may hold a change it
+   * inherited; retry, as for any other in flight. The change takes effect on every node
    * when its CONFIG entry APPLIES; resolves like propose(). A brand-new
    * member typically needs a snapshot install to catch up — the ordinary
    * replication path handles that once it is a member.

@@ -12137,6 +12137,18 @@ TEST(join_leave_and_timeout_now_are_answered_without_a_host) {
     rn_out_clear(n);
     rn_effects_clear(n);
 
+    /* Until the host reports this term's first entry applied, the log may
+     * still hold a predecessor's change: a join is told to come back. */
+    CHECK_OK(rn_handle(n, 40, jbuf, (uint32_t)jlen, 0.5));
+    CHECK_I64((long long)rn_out_count(n), 1);
+    {
+        uint32_t rl = 0;
+        const uint8_t *r = rn_out_bytes(n, 0, &rl);
+        CHECK_I64(reply_bool(r, rl, "retry"), 1);
+    }
+    rn_out_clear(n);
+    rn_applied(n, rn_commit_index(n));
+
     /* A join to the LEADER is not answered yet: the answer is a fact
      * about a CONFIG entry that has not committed. */
     CHECK_OK(rn_handle(n, 42, jbuf, (uint32_t)jlen, 0.5));
@@ -12802,6 +12814,427 @@ TEST(three_nodes_elect_a_leader_and_commit_without_a_host_language) {
     bj_builder_free(members);
 }
 
+/* ---- schedules a real network produces, over real snapshot stores ------- */
+
+/*
+ * A cluster whose links a test can cut, with the HOST's half of the
+ * contract (server/replica.c) played by net_host: adopt a committed
+ * install, apply CONFIG entries at apply time, report what applied.
+ */
+#define NET_MAX 5
+typedef struct {
+    int        count;
+    int64_t    now;
+    int        cut[NET_MAX + 1][NET_MAX + 1];     /* nothing passes      */
+    int        mute[NET_MAX + 1][NET_MAX + 1];    /* replies are lost    */
+    int        down[NET_MAX + 1];
+    int        capture;       /* hold the next install back, once        */
+    dbuf       held;
+    int        installs;      /* delivered                               */
+    struct {
+        int dfd; bj_ns ns; bj_io io;
+        elog *lent; raft_node *node; sst *store;
+        uint64_t applied;
+    } m[NET_MAX + 1];         /* by id; slot 0 is unused                 */
+} net;
+
+static void net_members(int n, dbuf *out) {
+    bj_builder *b = bj_builder_new();
+    bj_begin_array(b);
+    for (int i = 1; i <= n; i++) {
+        bj_begin_object(b);
+        bj_put_key(b, (const uint8_t *)"id", 2);
+        bj_put_int(b, i);
+        bj_end_object(b);
+    }
+    bj_end_array(b);
+    size_t len; const uint8_t *d = bj_builder_data(b, &len);
+    CHECK_OK(dbuf_put(out, d, len));
+    bj_builder_free(b);
+}
+
+static int net_open(net *w, int count) {
+    memset(w, 0, sizeof *w);
+    w->count = count;
+    dbuf members = {0};
+    net_members(count, &members);
+    for (int i = 1; i <= count; i++) {
+        char dir[64];
+        if (scratch_dir("nisaba-net", dir, sizeof dir)) return -1;
+        w->m[i].dfd = open(dir, O_RDONLY);
+        if (w->m[i].dfd < 0 || bjns_posix_open(w->m[i].dfd, &w->m[i].ns)) return -1;
+        bj_ns *ns = &w->m[i].ns;
+        if (ns->open(ns->ctx, "raft.bj", 7, BJ_NS_CREATE | BJ_NS_TRUNC, &w->m[i].io)) return -1;
+        w->m[i].lent = elog_create(&w->m[i].io);
+        w->m[i].node = w->m[i].lent ? rn_new((uint64_t)i, w->m[i].lent) : NULL;
+        w->m[i].store = sst_new("snap", 4);
+        if (!w->m[i].node || !w->m[i].store) return -1;
+        if (sst_scan(w->m[i].store, (const uint8_t *)"", 0)) return -1;
+        rn_set_ns(w->m[i].node, ns);
+        rn_set_snapstore(w->m[i].node, w->m[i].store);
+        if (rn_set_members(w->m[i].node, members.data, (uint32_t)members.len)) return -1;
+        rn_set_timing(w->m[i].node, 150, 300, 50);
+        /* Member 1 always draws the shortest timeout. */
+        rn_start(w->m[i].node, 0, i == 1 ? 0.0 : 0.9);
+    }
+    dbuf_free(&members);
+    return 0;
+}
+
+static void net_close(net *w) {
+    for (int i = 1; i <= w->count; i++) {
+        rn_free(w->m[i].node);
+        /* NULL once an adoption or a compaction handed it back. */
+        if (w->m[i].lent) {
+            elog_free(w->m[i].lent);
+            if (w->m[i].io.close) w->m[i].io.close(w->m[i].io.ctx);
+        }
+        sst_free(w->m[i].store);
+        bjns_posix_free(&w->m[i].ns);
+        close(w->m[i].dfd);
+    }
+    dbuf_free(&w->held);
+}
+
+static elog *net_log(net *w, int i) { return rn_log(w->m[i].node); }
+
+static void net_returned(net *w, int i, elog *old) {
+    if (!old) return;
+    elog_free(old);
+    if (w->m[i].io.close) w->m[i].io.close(w->m[i].io.ctx);
+    w->m[i].lent = NULL;
+}
+
+static void net_host(net *w, int i) {
+    raft_node *n = w->m[i].node;
+    if (rn_adopt_pending(n)) {
+        elog *old = NULL;
+        CHECK_OK(rn_adopt(n, NULL, 0, &old));
+        net_returned(w, i, old);
+        w->m[i].applied = elog_base_index(rn_log(n));
+    }
+    while (w->m[i].applied < rn_commit_index(n) &&
+           w->m[i].applied < elog_last_index(rn_log(n))) {
+        uint64_t at = w->m[i].applied + 1, term = 0;
+        int type = 0; const uint8_t *p = NULL; size_t plen = 0;
+        CHECK_OK(elog_get(rn_log(n), at, &term, &type, &p, &plen));
+        if (type == EL_CONFIG) {
+            dbuf cfg = {0};
+            CHECK_OK(dbuf_put(&cfg, p, plen));
+            const uint8_t *v; size_t vlen; int found = 0;
+            CHECK_OK(obj_get_field(cfg.data, cfg.len, (const uint8_t *)"members", 7,
+                                   &v, &vlen, &found));
+            CHECK_OK(rn_set_members(n, v, (uint32_t)vlen));
+            dbuf_free(&cfg);
+        }
+        w->m[i].applied = at;
+        rn_applied(n, at);
+    }
+    rn_effects_clear(n);
+}
+
+/* Deliver one member's outbox. `apply` 0 withholds the hosts' half. */
+static int net_deliver(net *w, int i, int apply) {
+    raft_node *n = w->m[i].node;
+    uint32_t count = rn_out_count(n);
+    if (!count) return 0;
+    typedef struct { int to, reply; uint64_t corr; dbuf bytes; } msg;
+    msg *q = (msg *)calloc(count, sizeof *q);
+    if (!q) return 0;
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t len = 0;
+        const uint8_t *b = rn_out_bytes(n, k, &len);
+        q[k].to = (int)rn_out_peer(n, k);
+        q[k].reply = rn_out_is_reply(n, k);
+        q[k].corr = rn_out_corr(n, k);
+        CHECK_OK(dbuf_put(&q[k].bytes, b, len));
+    }
+    rn_out_clear(n);
+    for (uint32_t k = 0; k < count; k++) {
+        int to = q[k].to;
+        const uint8_t *b = q[k].bytes.data;
+        uint32_t len = (uint32_t)q[k].bytes.len;
+        int lost = w->down[i] || to < 1 || to > w->count || w->down[to] || w->cut[i][to];
+        if (q[k].reply) {
+            if (to >= 1 && to <= w->count && !w->down[to]) {
+                if (lost || w->mute[i][to]) rn_on_fail(w->m[to].node, q[k].corr);
+                else rn_on_reply(w->m[to].node, q[k].corr, b, len, 0.5);
+            }
+        } else if (lost) {
+            rn_on_fail(n, q[k].corr);
+        } else {
+            int kind = -1;
+            CHECK_OK(rmsg_kind(b, len, &kind));
+            if (kind == RAFT_MSG_INSTALL_SNAPSHOT && w->capture) {
+                /* Timed out at the sender; still out there somewhere. */
+                w->capture = 0;
+                CHECK_OK(dbuf_put(&w->held, b, len));
+                rn_on_fail(n, q[k].corr);
+            } else {
+                if (kind == RAFT_MSG_INSTALL_SNAPSHOT) w->installs++;
+                CHECK_OK(rn_handle(w->m[to].node, q[k].corr, b, len, 0.5));
+                if (apply) net_host(w, to);
+            }
+        }
+        dbuf_free(&q[k].bytes);
+    }
+    free(q);
+    if (apply) net_host(w, i);
+    return 1;
+}
+
+static void net_pump(net *w) {
+    for (int round = 0; round < 40; round++) {
+        int any = 0;
+        for (int i = 1; i <= w->count; i++) any |= net_deliver(w, i, 1);
+        if (!any) return;
+    }
+}
+
+static void net_run(net *w, int64_t ms) {
+    for (int64_t end = w->now + ms; w->now < end; w->now += 10) {
+        for (int i = 1; i <= w->count; i++) {
+            if (w->down[i]) continue;
+            CHECK_OK(rn_tick(w->m[i].node, w->now, i == 1 ? 0.0 : i * 0.17));
+            net_host(w, i);
+        }
+        net_pump(w);
+    }
+}
+
+static void net_cut(net *w, int a, int b, int on) { w->cut[a][b] = w->cut[b][a] = on; }
+
+static void net_put(net *w, int i, const char *payload) {
+    uint64_t at = 0;
+    CHECK_OK(rn_propose(w->m[i].node, EL_NORMAL, (const uint8_t *)payload,
+                        (uint32_t)strlen(payload), &at));
+    net_host(w, i);
+    net_pump(w);
+}
+
+static int net_count(net *w, int i, const char *payload) {
+    int n = 0;
+    for (uint64_t x = elog_base_index(net_log(w, i)) + 1; x <= elog_last_index(net_log(w, i)); x++) {
+        uint64_t term; int type; const uint8_t *p; size_t len;
+        if (elog_get(net_log(w, i), x, &term, &type, &p, &len) == BJ_OK &&
+            type == EL_NORMAL && len == strlen(payload) && !memcmp(p, payload, len)) n++;
+    }
+    return n;
+}
+
+static int net_write(bj_ns *ns, const dbuf *name, const void *bytes, uint32_t len) {
+    bj_io io;
+    int e = ns->open(ns->ctx, (const char *)name->data, (uint32_t)name->len,
+                     BJ_NS_CREATE | BJ_NS_TRUNC, &io);
+    if (e) return e;
+    e = io.write(io.ctx, 0, (const uint8_t *)bytes, len);
+    if (io.close) io.close(io.ctx);
+    return e;
+}
+
+/* server/replica.c's snapshot_take over a one-file database: a generation
+ * at the applied floor, and the log compacted through it. */
+static void net_compact(net *w, int i) {
+    static const char STATE[] = "state";
+    bj_ns *ns = &w->m[i].ns;
+    sst *store = w->m[i].store;
+    elog *log = net_log(w, i);
+    uint64_t at = w->m[i].applied, term = 0, gen = sst_next_gen(store);
+    CHECK_OK(elog_term_at(log, at, &term));
+
+    dbuf name = {0}, manifest = {0}, sweep = {0};
+    CHECK_OK(sst_data_name(store, gen, "f0", 2, &name));
+    CHECK_OK(net_write(ns, &name, STATE, sizeof STATE));
+    bj_builder *files = bj_builder_new(), *config = bj_builder_new();
+    char gname[64];
+    snprintf(gname, sizeof gname, "%.*s", (int)name.len, (const char *)name.data);
+    bj_begin_array(files);
+    files_entry(files, "f0", gname, sizeof STATE,
+                (int64_t)bjfile_crc32(0, (const uint8_t *)STATE, sizeof STATE));
+    bj_end_array(files);
+    bj_begin_object(config);
+    bj_put_key(config, (const uint8_t *)"live", 4);
+    bj_begin_array(config);
+    bj_begin_object(config);
+    bj_put_key(config, (const uint8_t *)"role", 4);
+    bj_put_string(config, (const uint8_t *)"f0", 2);
+    bj_put_key(config, (const uint8_t *)"name", 4);
+    bj_put_string(config, (const uint8_t *)"live.bj", 7);
+    bj_end_object(config);
+    bj_end_array(config);
+    bj_end_object(config);
+    size_t flen, clen;
+    const uint8_t *f = bj_builder_data(files, &flen), *c = bj_builder_data(config, &clen);
+    CHECK_OK(sst_manifest_encode(at, term, c, (uint32_t)clen, f, (uint32_t)flen, &manifest));
+    bj_builder_free(files);
+    bj_builder_free(config);
+    name.len = 0;
+    CHECK_OK(sst_manifest_name(store, gen, &name));
+    CHECK_OK(net_write(ns, &name, manifest.data, (uint32_t)manifest.len));
+    CHECK_OK(sst_adopt_committed(store, gen, manifest.data, (uint32_t)manifest.len, &sweep));
+
+    name.len = 0;
+    CHECK_OK(sst_log_name(store, gen, &name));
+    bj_io io;
+    CHECK_OK(ns->open(ns->ctx, (const char *)name.data, (uint32_t)name.len,
+                      BJ_NS_CREATE | BJ_NS_TRUNC, &io));
+    elog *fresh = elog_create_at(&io, at, term);
+    CHECK_OK(elog_set_hard_state(fresh, elog_current_term(log), elog_voted_for(log)));
+    for (uint64_t x = at + 1; x <= elog_last_index(log); x++) {
+        uint64_t t, got; int type; const uint8_t *p; size_t len;
+        CHECK_OK(elog_get(log, x, &t, &type, &p, &len));
+        CHECK_OK(elog_append(fresh, t, type, p, (uint32_t)len, &got));
+    }
+    CHECK_OK(elog_sync(fresh));
+    elog *old = NULL;
+    rn_swap_log(w->m[i].node, fresh, &io, &old);
+    net_returned(w, i, old);
+    dbuf_free(&name); dbuf_free(&manifest); dbuf_free(&sweep);
+}
+
+TEST(a_late_install_cannot_take_back_what_a_member_acknowledged) {
+    /*
+     * An install the leader gave up on is still in the network. Its
+     * replacement lands, the member goes on to acknowledge ten writes, the
+     * leader commits them on that word -- and THEN the first copy arrives,
+     * in the same term, from the rightful leader. Adopting it rebased the
+     * log below all ten, and the next election could be won without them.
+     */
+    net w;
+    CHECK_FATAL(net_open(&w, 3) == 0);
+    net_cut(&w, 2, 1, 1); net_cut(&w, 2, 3, 1);
+    net_run(&w, 400);
+    CHECK_FATAL(rn_role(w.m[1].node) == RAFT_LEADER);
+    while (elog_last_index(net_log(&w, 1)) < 10) net_put(&w, 1, "early");
+    net_run(&w, 100);
+    net_compact(&w, 1);
+
+    /* 3 stops at 10, and 2 is installed at 10 -- the second copy. */
+    net_cut(&w, 3, 1, 1); net_cut(&w, 3, 2, 1);
+    w.capture = 1;
+    net_cut(&w, 2, 1, 0);
+    net_run(&w, 200);
+    CHECK_FATAL(w.held.len > 0);
+    CHECK_I64(elog_base_index(net_log(&w, 2)), 10);
+
+    for (int i = 0; i < 10; i++) net_put(&w, 1, "acked");
+    net_run(&w, 100);
+    CHECK_I64(rn_commit_index(w.m[1].node), 20);   /* on 2's word: 3 is cut off */
+    CHECK_I64(elog_last_index(net_log(&w, 3)), 10);
+
+    /* The late copy. Nothing to open for it, nothing adopted by it. */
+    dbuf names = {0};
+    CHECK_OK(rn_install_plan(w.m[2].node, w.held.data, (uint32_t)w.held.len, &names));
+    CHECK_I64(names.len, 0);
+    dbuf_free(&names);
+    CHECK_OK(rn_handle(w.m[2].node, 999999, w.held.data, (uint32_t)w.held.len, 0.5));
+    rn_out_clear(w.m[2].node);
+    net_host(&w, 2);
+    CHECK_I64(elog_last_index(net_log(&w, 2)), 20);
+
+    /* The leader dies. Whoever follows it has every acknowledged write. */
+    w.down[1] = 1;
+    net_cut(&w, 2, 3, 0);
+    net_run(&w, 2000);
+    int who = rn_role(w.m[2].node) == RAFT_LEADER ? 2 : 3;
+    CHECK_I64(rn_role(w.m[who].node), RAFT_LEADER);
+    CHECK_I64(net_count(&w, who, "acked"), 10);
+    net_close(&w);
+}
+
+TEST(a_member_that_compacted_past_the_probe_is_met_where_it_is) {
+    /*
+     * A member stores ten entries, its acks are lost, and it compacts. The
+     * leader's next probe is below that member's base, so the hint points
+     * FORWARD. Ignoring it walked the probe back to the leader's own base
+     * and rolled a current member back to an older snapshot.
+     */
+    net w;
+    CHECK_FATAL(net_open(&w, 3) == 0);
+    net_run(&w, 400);
+    CHECK_FATAL(rn_role(w.m[1].node) == RAFT_LEADER);
+    while (elog_last_index(net_log(&w, 1)) < 10) net_put(&w, 1, "early");
+    net_run(&w, 100);
+    net_compact(&w, 1);
+
+    w.mute[2][1] = 1;
+    for (int i = 0; i < 10; i++) net_put(&w, 1, "late");
+    net_run(&w, 200);
+    CHECK_I64(w.m[2].applied, 20);
+    CHECK(rn_match(w.m[1].node, 2) < 20);          /* the leader never heard */
+    net_compact(&w, 2);
+    CHECK_I64(elog_base_index(net_log(&w, 2)), 20);
+
+    w.mute[2][1] = 0;
+    net_run(&w, 300);
+    CHECK_I64(w.installs, 0);
+    CHECK_I64(elog_base_index(net_log(&w, 2)), 20);
+    CHECK_I64(rn_match(w.m[1].node, 2), 20);
+
+    net_put(&w, 1, "after");                       /* and it follows on */
+    CHECK_I64(rn_match(w.m[1].node, 2), 21);
+    net_close(&w);
+}
+
+TEST(a_new_leader_finishes_an_inherited_change_before_starting_another) {
+    /*
+     * The one-change gate was a flag on the leader that PROPOSED, so an
+     * election cleared it: the successor held an unapplied CONFIG in its
+     * log and would build the next one from the set before it.
+     */
+    net w;
+    CHECK_FATAL(net_open(&w, 4) == 0);
+    net_run(&w, 400);
+    CHECK_FATAL(rn_role(w.m[1].node) == RAFT_LEADER);
+    net_put(&w, 1, "x");
+    net_run(&w, 100);
+
+    /* 1 proposes removing 4; only 2 stores it, and 1 dies. */
+    net_cut(&w, 1, 3, 1); net_cut(&w, 1, 4, 1);
+    w.mute[2][1] = 1;
+    dbuf three = {0}, two = {0};
+    net_members(3, &three);
+    net_members(2, &two);
+    uint64_t first = 0, second = 0;
+    CHECK_OK(rn_change_membership(w.m[1].node, three.data, (uint32_t)three.len, &first));
+    net_pump(&w);
+    CHECK_I64(elog_last_index(net_log(&w, 2)), first);
+    CHECK(rn_commit_index(w.m[1].node) < first);
+    w.down[1] = 1;
+
+    /* 2 is elected, and everything commits while its host applies nothing:
+     * committed is not the same as in force, so the gate must still hold. */
+    int asked_unapplied = 0;
+    for (int64_t end = w.now + 2000; w.now < end && !asked_unapplied; w.now += 10) {
+        for (int i = 2; i <= 4; i++)
+            CHECK_OK(rn_tick(w.m[i].node, w.now, i == 2 ? 0.0 : 0.95));
+        for (int round = 0; round < 8; round++) {
+            for (int i = 2; i <= 4; i++) {
+                net_deliver(&w, i, 0);
+                if (rn_role(w.m[2].node) == RAFT_LEADER) {
+                    CHECK_I64(rn_config_in_flight(w.m[2].node), 1);
+                    CHECK_RC(rn_change_membership(w.m[2].node, two.data,
+                                                  (uint32_t)two.len, &second),
+                             RAFT_ERR_BUSY);
+                }
+            }
+        }
+        asked_unapplied = rn_role(w.m[2].node) == RAFT_LEADER &&
+                          rn_commit_index(w.m[2].node) > first;
+    }
+    CHECK_I64(asked_unapplied, 1);
+
+    /* Applied, the inherited change is in force and the gate opens. */
+    net_host(&w, 2);
+    CHECK_I64(rn_quorum(w.m[2].node), 2);          /* {1,2,3} */
+    CHECK_I64(rn_config_in_flight(w.m[2].node), 0);
+    CHECK_OK(rn_change_membership(w.m[2].node, two.data, (uint32_t)two.len, &second));
+    CHECK(second > first);
+    dbuf_free(&three); dbuf_free(&two);
+    net_close(&w);
+}
+
+
 int main(void) {
     RUN(raft_vote_follows_the_up_to_date_rule);
     RUN(raft_vote_is_at_most_one_per_term);
@@ -12832,6 +13265,9 @@ int main(void) {
     RUN(adopting_an_install_puts_its_files_where_the_database_looks);
     RUN(an_entry_overwritten_at_your_index_is_not_your_entry);
     RUN(an_install_crosses_two_c_nodes_and_nothing_else);
+    RUN(a_late_install_cannot_take_back_what_a_member_acknowledged);
+    RUN(a_member_that_compacted_past_the_probe_is_met_where_it_is);
+    RUN(a_new_leader_finishes_an_inherited_change_before_starting_another);
     RUN(a_staged_install_adopts_nothing_unless_every_byte_checks_out);
     RUN(a_reply_goes_to_whoever_the_message_says_sent_it);
     RUN(snapshot_names_round_trip_through_the_scanner);

@@ -258,6 +258,11 @@ struct raft_node {
      * through the outbox like every other message.
      */
     int      config_in_flight;
+    /* Where this leader's term begins (its no-op), and how far the host
+     * has applied: together, whether everything a previous leader left in
+     * the log has taken effect here. See config_busy. */
+    uint64_t term_start;
+    uint64_t applied;
     struct { uint64_t peer, corr; } pending[RN_MAX_PENDING];
     uint32_t npending;
 
@@ -311,6 +316,7 @@ static void flush_pending(raft_node *n, int ok);
 static void lose_reads(raft_node *n);
 static void settle_all_lost(raft_node *n);
 static int  votes_now(const raft_node *n);
+static int  config_busy(const raft_node *n);
 
 static rn_peer *peer_of(raft_node *n, uint64_t id) {
     for (uint32_t i = 0; i < n->npeers; i++)
@@ -758,8 +764,8 @@ static int become_leader(raft_node *n) {
     uint64_t at = 0;
     int e = elog_append(n->log, elog_current_term(n->log), EL_NOOP,
                         (const uint8_t *)"", 0, &at);
-    (void)at;
     if (e) return e;
+    n->term_start = at;
     e = elog_sync(n->log);
     if (e) return e;
 
@@ -1191,6 +1197,23 @@ static int count_files(void *vctx, uint32_t i, const uint8_t *el, size_t el_len)
     return 0;
 }
 
+/*
+ * Does this node already hold, committed, everything `in` would give it?
+ *
+ * Adoption replaces the log with one based at the snapshot's boundary, so
+ * adopting an OLDER one discards entries above it -- entries this node has
+ * acknowledged, and which a leader may have counted toward a commit. A
+ * delayed or repeated install is enough to deliver one, within a single
+ * term, so the term rules do not catch it.
+ *
+ * Both halves matter: a commit index can sit above the last entry a
+ * rebased log holds, and a boundary in that gap is news.
+ */
+static int install_is_old(const raft_node *n, const raft_install *in) {
+    return in->last_included_index <= n->commit_index &&
+           in->last_included_index <= elog_last_index(n->log);
+}
+
 /* Forget a staging attempt. The files it made are left on disk with no
  * manifest naming them: an orphan the next sweep collects, which is the
  * ordering snapstore.h's commit protocol depends on -- the manifest is
@@ -1226,6 +1249,7 @@ int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out) {
 
     raft_install in;
     if (rmsg_install_read(msg, len, &in) != BJ_OK) return BJ_OK;
+    if (install_is_old(n, &in)) return BJ_OK;   /* acknowledged, never staged */
 
     uint64_t gen;
     int e = BJ_OK;
@@ -1421,6 +1445,16 @@ static int handle_install(raft_node *n, uint64_t corr,
         return e;
     }
     term = elog_current_term(n->log);
+
+    /* Success, not a refusal: this node does stand at the boundary, and a
+     * leader told otherwise would only start the transfer over. */
+    if (install_is_old(n, &in)) {
+        dbuf reply = {0};
+        e = rmsg_build_install_reply(term, 1, 0, &reply);
+        if (!e) e = queue(n, in.leader_id, corr, 1, reply.data, reply.len);
+        dbuf_free(&reply);
+        return e;
+    }
 
     int ok = 0, restart = 0;
     if (in.manifest) {
@@ -2142,7 +2176,7 @@ static int handle_join(raft_node *n, uint64_t corr, const uint8_t *msg, uint32_t
             return reply_members(n, 0, corr);
         }
     }
-    if (n->config_in_flight) return reply_error(n, 0, corr, NULL, 1);
+    if (config_busy(n)) return reply_error(n, 0, corr, NULL, 1);
 
     /* Everyone else, plus the applicant. */
     int voting = 0;
@@ -2198,7 +2232,7 @@ static int handle_leave(raft_node *n, uint64_t corr, const uint8_t *msg, uint32_
 
     uint32_t elen = 0;
     if (!record_of(n, id, &elen)) return reply_members(n, 0, corr);  /* already gone */
-    if (n->config_in_flight) return reply_error(n, 0, corr, NULL, 1);
+    if (config_busy(n)) return reply_error(n, 0, corr, NULL, 1);
 
     uint32_t mlen = 0;
     const uint8_t *members = members_span(n, &mlen);
@@ -2422,6 +2456,19 @@ static int on_append_reply(raft_node *n, rn_peer *p, const uint8_t *reply, uint3
         return BJ_OK;
     }
 
+    /*
+     * A hint AHEAD of the probe is a follower whose log is based above it:
+     * it compacted past entries whose acks we never got. Follow it. Backing
+     * off instead walks away from that follower, one entry per round trip,
+     * until our own base is reached and it is sent a snapshot older than
+     * what it holds. Only the probe moves; `match` still waits for proof.
+     */
+    if (have_hint && (uint64_t)hint > p->next &&
+        (uint64_t)hint <= elog_last_index(n->log) + 1) {
+        p->next = (uint64_t)hint;
+        return replicate_to(n, p);
+    }
+
     raft_backoff_out b;
     raft_backoff((uint64_t)hint, have_hint, p->next, p->match, &b);
     p->next = b.next;
@@ -2577,11 +2624,23 @@ static void flush_pending(raft_node *n, int ok) {
     n->npending = 0;
 }
 
+/*
+ * May a membership change NOT start yet?
+ *
+ * One this leader proposed is `config_in_flight`. One it INHERITED is not:
+ * the entry is in the log, uncommitted or merely unapplied, and a change
+ * built now would be built from the set before it -- two changes in flight,
+ * whose quorums need not overlap. Everything inherited sits below this
+ * term's no-op, so once that has applied there is nothing left to inherit.
+ */
+static int config_busy(const raft_node *n) {
+    return n->config_in_flight ||
+           (n->role == RAFT_LEADER && n->applied < n->term_start);
+}
+
 int rn_change_membership(raft_node *n, const uint8_t *members, uint32_t len,
                          uint64_t *out_index) {
     if (n->role != RAFT_LEADER) return BJ_ERR_STATE;
-    if (n->config_in_flight) return RAFT_ERR_BUSY;
-
     /* Merge with what the log already carries, so an id-only proposal
      * cannot erase an address (raft_core.h's members_merge). */
     uint32_t known_len = 0;
@@ -2613,6 +2672,10 @@ int rn_change_membership(raft_node *n, const uint8_t *members, uint32_t len,
         if (e) { dbuf_free(&merged); return e; }
     }
 
+    /* After the refusals above, which are for good: "busy" invites a retry,
+     * and a set that can never be adopted must not be sent round again. */
+    if (config_busy(n)) { dbuf_free(&merged); return RAFT_ERR_BUSY; }
+
     /* The CONFIG entry's payload: { members: [records] }. */
     bj_builder *b = bj_builder_new();
     if (!b) { dbuf_free(&merged); return BJ_ERR_OOM; }
@@ -2631,7 +2694,7 @@ int rn_change_membership(raft_node *n, const uint8_t *members, uint32_t len,
     return e;
 }
 
-int rn_config_in_flight(const raft_node *n) { return n->config_in_flight; }
+int rn_config_in_flight(const raft_node *n) { return config_busy(n); }
 
 /* ---- what the host still owns ------------------------------------------- */
 
@@ -2681,7 +2744,9 @@ static void settle_all_lost(raft_node *n) {
 }
 
 void rn_applied(raft_node *n, uint64_t index) {
-    if (n) settle_through(n, index);
+    if (!n) return;
+    if (index > n->applied) n->applied = index;
+    settle_through(n, index);
 }
 
 /*

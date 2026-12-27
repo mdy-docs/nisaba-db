@@ -373,6 +373,11 @@ const uint8_t *rn_adopted(const raft_node *n, uint32_t *len);
  * One at a time is a safety rule, not a policy: a single-server change
  * is safe because it commits under the OLD quorum, which requires that
  * the next one cannot start until this one has.
+ *
+ * That includes a change a PREVIOUS leader left in the log. A new leader
+ * is therefore RAFT_ERR_BUSY until the host reports (rn_applied) that its
+ * term's first entry has applied -- a moment, and retryable like any other
+ * busy. rn_config_in_flight answers the same question.
  */
 int rn_change_membership(raft_node *n, const uint8_t *members, uint32_t len,
                          uint64_t *out_index);

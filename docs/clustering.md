@@ -226,7 +226,9 @@ HTTP.
 - **One change at a time.** A second `changeMembership` while one is in
   flight is refused (`{ retry: true }` on the wire; `joinGroup`
   retries). This serialization is what makes single-server changes safe
-  without joint consensus.
+  without joint consensus. A freshly elected leader refuses the same way
+  until its term's first entry has applied, because the log it inherited
+  may hold a change that has not taken effect yet.
 - **Quorum math moves only at promotion.** A joiner is a learner until
   caught up, so adding a member never thins the failure margin; the
   electorate grows only when the promotion CONFIG entry applies.

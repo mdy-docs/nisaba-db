@@ -219,6 +219,9 @@ struct replica {
     snapjob   *snap;            /* one begun and not yet committed, or NULL */
     origin    *origins;         /* by name; of the latest generation, if ours */
     uint32_t   n_origins;
+    uint64_t   restoring;       /* the boundary of an install whose files are not
+                                 * in place yet, or 0 (replica_adopt_begin) */
+    snapcopy  *stage;           /* its files being copied; NULL is not being */
     uint64_t   snap_retry_at;   /* not before this, after one failed */
     uint64_t   applied;
     /*
@@ -388,6 +391,7 @@ static int apply_caught_up(replica *r);
 static int refuse(const replica *r, int code, dbuf *out);
 static int snapshot_answer_latest(replica *r, dbuf *out);
 static void note_role(replica *r);
+static void stage_drop(replica *r);
 
 static conversation *conv_open(replica *r, uint64_t theirs, uint64_t from) {
     for (int i = 0; i < REPLICA_MAX_CONV; i++) {
@@ -927,6 +931,9 @@ static int copy_file(bj_ns *ns, const char *src, uint32_t src_len,
 /* Remove every NUL-separated name in `plan`, best-effort: a name that
  * fails to unlink is swept at the next open, and nothing adopted can be
  * lost by failing to delete what superseded it. */
+/* An install's files, while they are copied and before they are renamed. */
+#define STAGE_PREFIX "__stage__-"
+
 static void remove_all(bj_ns *ns, const uint8_t *plan, size_t len) {
     for (size_t at = 0; at < len; ) {
         size_t end = at;
@@ -1361,7 +1368,7 @@ static int snap_commit(replica *r) {
 
 /* Is the state machine about to be replaced from outside? */
 static int snap_overtaken(const replica *r) {
-    return rn_adopt_pending(r->node) || rn_installing(r->node);
+    return r->restoring || rn_adopt_pending(r->node) || rn_installing(r->node);
 }
 
 /* Every `snapshot` request that is still waiting, answered with `code`. */
@@ -1831,6 +1838,17 @@ static int restore_if_unusable(replica *r) {
 /* Crashed attempts and superseded generations, swept at open the way
  * the store's contract promises. Best-effort throughout. */
 static void startup_sweep(replica *r) {
+    /* And an install that was being copied: it has been restored by now, or
+     * it never got as far as mattering. */
+    dbuf all = {0};
+    if (root_list_files(r->rt, NULL, 0, &all) == BJ_OK) {
+        for (size_t at = 0; at < all.len; at += strlen((const char *)all.data + at) + 1) {
+            const char *name = (const char *)all.data + at;
+            if (strncmp(name, STAGE_PREFIX, sizeof STAGE_PREFIX - 1) == 0)
+                r->ns->remove(r->ns->ctx, name, (uint32_t)strlen(name));
+        }
+    }
+    dbuf_free(&all);
     dbuf plan = {0};
     if (sst_sweep_plan(r->store, &plan) == BJ_OK)
         remove_all(r->ns, plan.data, plan.len);
@@ -2522,6 +2540,7 @@ void replica_close(replica *r) {
     if (r->writer) { wr_close(r->writer); r->writer = NULL; }
     /* And a copy under way: the next boot begins its own. */
     snap_drop(r, 0);
+    stage_drop(r);
     origins_forget(r);
     /* The instance outlives this call in some teardowns, and a reader
      * whose ctx has been freed must not be reachable from it. */
@@ -2549,11 +2568,88 @@ int replica_adopt_pending(const replica *r) {
     return r && r->node && rn_adopt_pending(r->node);
 }
 
-int replica_adopt(replica *r, const char *victims, size_t victims_len) {
+/* ---- an install, put in place behind the state it replaces --------------
+ *
+ * Copying a snapshot onto the live files takes as long as the databases are
+ * big, and this used to do it with the loop stopped: a member that heard
+ * nobody, answered nobody and missed its heartbeats. Now it is in halves.
+ *
+ * replica_adopt_begin moves the LOG (rn_adopt_log), which is a few
+ * kilobytes, and starts copying the generation to files of its own beside
+ * the live ones. The member goes on: it takes entries, acknowledges them,
+ * votes, and answers stale reads from the state it had. It applies nothing
+ * and does not stand for election.
+ *
+ * replica_adopt_finish, once the copies are durable, has only names to
+ * change, and that is all the databases are closed for.
+ *
+ * RESTORING_FILE is there from before the log moves until after the last
+ * name has, so a crash anywhere between restores the generation at the next
+ * start (restore_if_unusable) and replays the log above it.
+ */
+static uint32_t stage_name(char *out, size_t cap, uint32_t i) {
+    return (uint32_t)snprintf(out, cap, STAGE_PREFIX "%u.bj", i);
+}
+
+static void stage_drop(replica *r) {
+    if (!r->stage) return;
+    sc_abandon(r->stage);
+    sc_free(r->stage);
+    r->stage = NULL;
+}
+
+/* Begin copying the latest generation's files to names of their own. */
+static int stage_begin(replica *r) {
+    dbuf latest = {0}, name = {0};
+    uint32_t n = 0;
+    heldfile *held = held_files(r, &latest, &n);
+    snapcopy *copy = sc_new(r->ns, NULL);
+    int e = copy ? BJ_OK : BJ_ERR_OOM;
+    if (!e && !held) e = SST_ERR_MANIFEST;
+    for (uint32_t i = 0; !e && i < n; i++) {
+        char to[40];
+        const uint32_t to_len = stage_name(to, sizeof to, i);
+        bj_io io;
+        name.len = 0;
+        e = sst_data_name(r->store, sst_latest_gen(r->store), (const char *)held[i].role,
+                          held[i].role_len, &name);
+        if (!e) e = r->ns->open(r->ns->ctx, (const char *)name.data, (uint32_t)name.len, 0, &io);
+        if (!e) e = sc_add(copy, &io, held[i].size, to, to_len, NULL);
+    }
+    if (!e) e = sc_start(copy);
+    free(held);
+    dbuf_free(&latest);
+    dbuf_free(&name);
+    if (e) { sc_abandon(copy); sc_free(copy); return e; }
+    r->stage = copy;
+    return BJ_OK;
+}
+
+/* Superseded: the legacy log, older store logs, and older generations. */
+static void sweep_superseded(replica *r) {
+    r->ns->remove(r->ns->ctx, REPLICA_WAL, (uint32_t)strlen(REPLICA_WAL));
+    dbuf listing = {0}, keep = {0}, prune = {0}, sweep = {0};
+    if (root_list_files(r->rt, NULL, 0, &listing) == BJ_OK &&
+        sst_log_name(r->store, sst_latest_gen(r->store), &keep) == BJ_OK &&
+        sst_prune_logs_plan(r->store, listing.data, (uint32_t)listing.len,
+                            (const char *)keep.data, (uint32_t)keep.len,
+                            &prune) == BJ_OK) {
+        remove_all(r->ns, prune.data, prune.len);
+    }
+    if (sst_sweep_plan(r->store, &sweep) == BJ_OK)
+        remove_all(r->ns, sweep.data, sweep.len);
+    dbuf_free(&listing); dbuf_free(&keep); dbuf_free(&prune); dbuf_free(&sweep);
+}
+
+int replica_adopt_begin(replica *r) {
     if (!r) return BJ_ERR_STATE;
-    uint64_t boundary = rn_adopt_boundary(r->node);
+    /* A newer install, while an older one was still being copied. */
+    stage_drop(r);
+    int e = restoring_begin(r->ns);
+    if (e) return e;
+    const uint64_t boundary = rn_adopt_boundary(r->node);
     elog *old = NULL;
-    int e = rn_adopt(r->node, victims, victims_len, &old);
+    e = rn_adopt_log(r->node, &old);
     if (e) return e;
     if (old) {
         /* The log we lent came back; the node owns its rebased one. */
@@ -2563,16 +2659,104 @@ int replica_adopt(replica *r, const char *victims, size_t victims_len) {
     }
     r->host_owns_log = 0;
     r->log = rn_log(r->node);
-    origins_forget(r);          /* the live files were written over in place */
+    r->restoring = boundary;
+    rn_hold_campaign(r->node, 1);
+    sweep_superseded(r);
+
+    /* Without the copies the files are written in place at the end, with the
+     * loop stopped: slower for everybody, and just as right. */
+    e = stage_begin(r);
+    if (e) {
+        fprintf(stderr, "replica: an install cannot be copied in the background (%s)\n",
+                dc_strerror(e));
+        fflush(stderr);
+    }
+    return BJ_OK;
+}
+
+int replica_adopt_ready(const replica *r) {
+    int rc;
+    return r && r->restoring && !rn_adopt_pending(r->node) &&
+           (!r->stage || sc_done(r->stage, &rc));
+}
+
+/* The databases with a file among `names`, and the root, made durable. */
+static int sync_names(replica *r, const char *names, size_t len) {
+    const char *last = NULL;
+    size_t last_len = 0;
+    int e = BJ_OK;
+    for (size_t at = 0; !e && at < len; at += strlen(names + at) + 1) {
+        const char *slash = strchr(names + at, '/');
+        if (!slash) continue;
+        const size_t n = (size_t)(slash - (names + at));
+        if (last && n == last_len && memcmp(last, names + at, n) == 0) continue;
+        last = names + at;
+        last_len = n;
+        e = root_sync_db(r->rt, last, (uint32_t)n);
+    }
+    if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
+    return e;
+}
+
+int replica_adopt_finish(replica *r, const char *victims, size_t victims_len) {
+    if (!replica_adopt_ready(r)) return BJ_ERR_STATE;
+    const uint64_t boundary = r->restoring;
+    int copied = BJ_ERR_STATE;
+    if (r->stage) (void)sc_done(r->stage, &copied);
+    if (copied) {
+        if (r->stage) {
+            fprintf(stderr, "replica: copying an install in the background failed (%s);"
+                            " copying it now\n", dc_strerror(copied));
+            fflush(stderr);
+        }
+        stage_drop(r);          /* first: it may be what filled the disk */
+    }
+
+    dbuf latest = {0}, live = {0};
+    uint32_t n = 0;
+    heldfile *held = held_files(r, &latest, &n);
+    int e = held ? BJ_OK : SST_ERR_MANIFEST;
+    if (!e && !copied && sc_count(r->stage) != n) e = BJ_ERR_STATE;
+
+    /* What the generation does not have goes first. A journal left behind is
+     * the sharp one: recovery would replay it over a restored file. */
+    for (size_t at = 0; !e && at < victims_len; at += strlen(victims + at) + 1) {
+        const uint32_t len = (uint32_t)strlen(victims + at);
+        heldfile key = { .live = (const uint8_t *)victims + at, .live_len = len };
+        if (!bsearch(&key, held, n, sizeof *held, held_by_live))
+            e = r->ns->remove(r->ns->ctx, victims + at, len);
+    }
+    for (uint32_t i = 0; !e && !copied && i < n; i++) {
+        char from[40];
+        const uint32_t from_len = stage_name(from, sizeof from, i);
+        e = instns_rename(r->ns, from, from_len, (const char *)held[i].live, held[i].live_len);
+    }
+    if (!e && copied) e = restore_live_files(r, &latest);
+    for (uint32_t i = 0; !e && i < n; i++) {
+        e = dbuf_put(&live, held[i].live, held[i].live_len);
+        if (!e) e = dbuf_put(&live, (const uint8_t *)"", 1);
+    }
+    if (!e) e = sync_names(r, (const char *)live.data, live.len);
+    if (!e) e = sync_names(r, victims, victims_len);
+    free(held);
+    dbuf_free(&latest);
+    dbuf_free(&live);
+    if (e) return e;
+    if (r->stage) { sc_free(r->stage); r->stage = NULL; }   /* the files have moved */
+
+    origins_forget(r);
     r->applied = boundary;
     r->submitted = boundary;
     /* The adopted generation is this member's whole state and the rebased
-     * log starts at its boundary -- a mark that covers the whole log by
-     * construction, which is the only kind the boot trusts (applied.h).
-     * Best-effort: a miss costs one restore, converging. */
+     * log starts at its boundary, so a committed generation proves the mark
+     * (applied.h). Best-effort: a miss costs one restore, converging. */
     (void)applied_mark_store(r->ns, boundary);
     r->mark = boundary;
     r->mark_carries = 0;
+    e = restoring_end(r->ns);
+    if (e) return e;
+    r->restoring = 0;
+    rn_hold_campaign(r->node, 0);
 
     /*
      * Whatever is STILL waiting is waiting on an instance that no longer
@@ -2593,22 +2777,6 @@ int replica_adopt(replica *r, const char *victims, size_t victims_len) {
      */
     for (int i = 0; i < REPLICA_MAX_PENDING; i++)
         if (r->waiting[i].used) pending_release(&r->waiting[i]);
-
-    /* The housekeeping local compaction does after its own swap: the
-     * legacy log is superseded by the store's, older store logs by the
-     * adopted generation's, and older generations by this one. */
-    r->ns->remove(r->ns->ctx, REPLICA_WAL, (uint32_t)strlen(REPLICA_WAL));
-    dbuf listing = {0}, keep = {0}, prune = {0}, sweep = {0};
-    if (root_list_files(r->rt, NULL, 0, &listing) == BJ_OK &&
-        sst_log_name(r->store, sst_latest_gen(r->store), &keep) == BJ_OK &&
-        sst_prune_logs_plan(r->store, listing.data, (uint32_t)listing.len,
-                            (const char *)keep.data, (uint32_t)keep.len,
-                            &prune) == BJ_OK) {
-        remove_all(r->ns, prune.data, prune.len);
-    }
-    if (sst_sweep_plan(r->store, &sweep) == BJ_OK)
-        remove_all(r->ns, sweep.data, sweep.len);
-    dbuf_free(&listing); dbuf_free(&keep); dbuf_free(&prune); dbuf_free(&sweep);
 
     fprintf(stderr, "nisaba: snapshot install adopted at index %llu\n",
             (unsigned long long)boundary);
@@ -2685,6 +2853,7 @@ int replica_wait_ms(const replica *r, uint64_t now) {
      * It cannot spin: apply_committed either advances `applied` or
      * halts the replica outright.
      */
+    if (r->restoring) return r->stage && !sc_threaded(r->stage) ? 0 : r->tick_ms;
     if (r->applied < rn_commit_index(r->node)) {
         if (!r->writer) return 0;
         /*
@@ -2997,6 +3166,9 @@ static int pump_submit(replica *r) {
 }
 
 static int apply_committed(replica *r) {
+    /* The entries above an install are entries on ITS state, and the files
+     * are still the old one. */
+    if (r->restoring) return BJ_OK;
     /*
      * THE ASYNCHRONOUS PUMP, when there is a writer: bring home what has
      * finished, hand over what has committed, and DO NOT WAIT -- the
@@ -3872,6 +4044,10 @@ static int replica_status(const replica *r, dbuf *out) {
      * vote until it has entries (rn_hold_vote_while_blank). An operator
      * needs to see it, and a test needs to see it CLEAR, which is the half
      * that a log line at startup cannot show. */
+    /* An install is being put in place: `applied` is the state it replaces,
+     * and so below `base`. */
+    if (!e) e = bj_put_key(b, (const uint8_t *)"restoring", 9);
+    if (!e) e = bj_put_bool(b, r->restoring != 0);
     if (!e) e = bj_put_key(b, (const uint8_t *)"voteHeld", 8);
     if (!e) e = bj_put_bool(b, rn_vote_held(r->node) ? 1 : 0);
     /* Read routing, for the same reason as the log's bounds above: a
@@ -4641,6 +4817,7 @@ static void resume_builds(replica *r) {
 int replica_tick(replica *r, uint64_t now) {
     if (!r) return BJ_ERR_STATE;
 
+    if (r->stage) sc_step(r->stage, REPLICA_SNAP_SLICE);
     int snap_e = snap_pump(r, now);
     if (snap_e) return snap_e;
 

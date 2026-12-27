@@ -260,4 +260,84 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a snapshot under load', 
     [p, a] = await restarted(p, 't');
     expect(await a.db('t').collection('c').countDocuments({})).toBe(51);
   }, 60000);
+
+  /* Three members, and the third has missed more than the log still holds. */
+  const lagging = async (docs) => {
+    await start(1, 0);
+    const a = await connect(1);
+    await a.db('t').collection('c').insertOne({ n: -1 });
+    await start(2, 0, '--join', `127.0.0.1:${base + 21}`);
+    const p = await start(3, 0, '--join', `127.0.0.1:${base + 21}`);
+    const c3 = await connect(3);
+    for (const end = Date.now() + 20000; (await c3.ping()).applied < (await a.ping()).applied; await sleep(20))
+      if (Date.now() > end) throw new Error(`member 3 never caught up; it said: ${p.log}`);
+    p.kill('SIGKILL');
+    await p.gone;
+    for (let i = 0; i < docs; i += 50) await fill(a.db('t').collection('c'), i, 50);
+    await a.db('new').collection('c').insertOne({ n: 1 });
+    await a.snapshot();
+    return a;
+  };
+  const adopted = async (p) => {
+    for (const end = Date.now() + 40000; !p.log.includes('install adopted'); await sleep(10))
+      if (Date.now() > end) throw new Error(`never installed; it said: ${p.log}`);
+  };
+  const staged = () => fs.readdirSync(dirOf(3)).filter((f) => /^__(stage|restoring)__/.test(f));
+  const holds = async (c, docs) => {
+    expect(await c.db('t').collection('c').countDocuments({}, { stale: true })).toBe(docs + 1);
+    expect(await c.db('new').collection('c').countDocuments({}, { stale: true })).toBe(1);
+    expect(staged()).toEqual([]);
+  };
+
+  it('a follower goes on being one while an install is put in place', async () => {
+    const a = await lagging(2000);
+    const p = await start(3, 0);
+    const c = await connect(3);
+    let during = 0, old = 0;
+    while (!p.log.includes('install adopted')) {
+      const s = await c.ping();
+      if (s.restoring) {
+        during++;
+        expect(s.applied).toBeLessThan(s.base);
+        old += await c.db('t').collection('c').countDocuments({}, { stale: true }).then((n) => n === 1);
+        /* And it takes what the leader sends it, which is one more vote. */
+        await a.db('t').collection('d').insertOne({ n: during });
+      }
+      await sleep(1);
+    }
+    expect(during).toBeGreaterThan(2);
+    expect(old).toBeGreaterThan(2);
+    await holds(c, 2000);
+    const want = (await a.ping()).applied;
+    for (const end = Date.now() + 10000; (await c.ping()).applied < want && Date.now() < end; ) await sleep(10);
+    expect(await c.db('t').collection('d').countDocuments({}, { stale: true })).toBe(during);
+  }, 90000);
+
+  it('finishes an install it was killed in the middle of', async () => {
+    await lagging(2000);
+    let p = await start(3, 0);
+    let c = await connect(3);
+    for (const end = Date.now() + 40000; !(await c.ping()).restoring; )
+      if (Date.now() > end) throw new Error(`never saw it restoring; it said: ${p.log}`);
+    p.kill('SIGKILL');
+    await p.gone;
+    expect(p.log).not.toContain('install adopted');
+    expect(staged()).toContain('__restoring__.bj');
+    p = await start(3, 0);
+    expect(p.log).toMatch(/an earlier restore was interrupted/);
+    c = await connect(3);
+    await holds(c, 2000);
+  }, 90000);
+
+  it('writes an install in place when it cannot be copied beside', async () => {
+    await lagging(100);
+    /* Something no file can be created over, where the first copy goes. */
+    fs.mkdirSync(path.join(dirOf(3), '__stage__-0.bj', 'in-the-way'), { recursive: true });
+    const p = await start(3, 0);
+    await adopted(p);
+    const c = await connect(3);
+    expect(p.log).toContain('copying it now');
+    fs.rmSync(path.join(dirOf(3), '__stage__-0.bj'), { recursive: true });
+    await holds(c, 100);
+  }, 60000);
 });

@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -155,6 +156,22 @@ int instns_link(bj_ns *ns, const char *from, uint32_t from_len,
     if (e) return e;
     const int fd = ((idir *)ns->ctx)->rootfd;
     return linkat(fd, a, fd, b, 0) == 0 ? BJ_OK : BJ_ERR_STATE;
+}
+
+int instns_rename(bj_ns *ns, const char *from, uint32_t from_len,
+                  const char *to, uint32_t to_len) {
+    char a[INAME_MAX], b[INAME_MAX];
+    int slash = -1;
+    int e = name_to_cstr(from, from_len, a, &slash);
+    if (!e) e = name_to_cstr(to, to_len, b, &slash);
+    if (e) return e;
+    const int fd = ((idir *)ns->ctx)->rootfd;
+    if (slash > 0) {
+        b[slash] = '\0';
+        if (mkdirat(fd, b, 0755) != 0 && errno != EEXIST) return BJ_ERR_STATE;
+        b[slash] = '/';
+    }
+    return renameat(fd, a, fd, b) == 0 ? BJ_OK : BJ_ERR_STATE;
 }
 
 int instns_ident(const bj_ns *ns, const char *name, uint32_t name_len, inst_ident *out) {

@@ -610,7 +610,7 @@ static int listen_on(const char *host, int port) {
  * cannot make the server hold an unbounded number of answers for it.
  */
 /*
- * A committed install waiting to be adopted (replica.h's orchestration
+ * An install whose files are copied and ready (replica.h's orchestration
  * contract). The instance must be CLOSED across the swap -- its open
  * collections are positioned in the very files being replaced -- and
  * reopened on the other side; its lifetime is this file's, which is why
@@ -647,7 +647,7 @@ static int adopt_install(dbi **inst, replica *rep, dbi_root *rootops, int order,
 
     dbi_close(*inst);
     *inst = NULL;
-    if (!e) e = replica_adopt(rep, (const char *)victims.data, victims.len);
+    if (!e) e = replica_adopt_finish(rep, (const char *)victims.data, victims.len);
     if (!e) e = dbi_open(rootops, order, inst);
     if (!e) replica_set_instance(rep, *inst);
 
@@ -873,15 +873,26 @@ static int serve_forever(dbi **inst_p, replica *rep, peers *px, int srv,
                 fprintf(stderr, "replica: halted (%d: %s)\n", te, dc_strerror(te));
                 break;
             }
+            /* An install that has committed: the log moves to it now, and
+             * its files are copied while this loop goes on. */
+            if (replica_adopt_pending(rep)) {
+                int be = replica_drain_applies(rep);
+                if (!be) be = replica_adopt_begin(rep);
+                if (be != 0) {
+                    fprintf(stderr, "replica: an install could not begin (%d: %s)\n",
+                            be, dc_strerror(be));
+                    break;
+                }
+            }
             /*
-             * An install that has committed and is waiting on the live
-             * files. Between this line and its return every open cursor
+             * And one whose copies are made, and are waiting to take the
+             * live files' names. Between this line and its return every open cursor
              * and stream dies with the instance -- the state they were
              * positioned in is the one being replaced, and a member that
              * receives installs is a follower nobody could open one on
              * anyway.
              */
-            if (replica_adopt_pending(rep)) {
+            if (replica_adopt_ready(rep)) {
                 /* THE WRITER FIRST: everything already handed to it is
                  * applied and its results delivered into the requests
                  * waiting for them, before the instance those applies run
@@ -911,7 +922,7 @@ static int serve_forever(dbi **inst_p, replica *rep, peers *px, int srv,
                  * stop existing. The drain reaps a finished read into the
                  * request that is waiting for it; delivery is a later step
                  * of the same pass, and adoption happens in between --
-                 * `replica_adopt` releases every pending, because whatever
+                 * `replica_adopt_finish` releases every pending, because whatever
                  * is waiting there is waiting on an instance that is gone.
                  *
                  * That was true when it was written. Once a FOLLOWER began

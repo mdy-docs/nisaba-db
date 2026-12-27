@@ -394,6 +394,8 @@ typedef struct {
     /* A snapshot begun and not yet committed: what it is of, and when its
      * copy will have finished. Gone with the process. */
     struct { uint64_t gen, at, term, origin; int64_t due; snapcopy *copy; dbuf config, want; } snap;
+    /* An install whose log is in place and whose files are not yet. */
+    uint64_t   restoring; int64_t restore_due; snapcopy *stage;
     uint64_t   origin;              /* the live file the last one was of      */
 } node;
 
@@ -913,7 +915,15 @@ static int snap_commit(world *w, node *nd) {
     return e;
 }
 
-/* replica_adopt, and the reopen around it. */
+static void stage_drop(node *nd) {
+    sc_free(nd->stage);
+    nd->stage = NULL;
+}
+static uint32_t stage_name(char *out, size_t cap, int i) {
+    return (uint32_t)snprintf(out, cap, "__stage__-%d.bj", i);
+}
+
+/* replica_adopt_begin: the log, and a copy of the files begun. */
 static int host_adopt(world *w, node *nd) {
     uint64_t at = rn_adopt_boundary(nd->n);
     if (at < nd->applied) {
@@ -921,16 +931,49 @@ static int host_adopt(world *w, node *nd) {
                nd->applied, at);
         return BJ_OK;
     }
+    if (nd->stage) { sc_abandon(nd->stage); stage_drop(nd); }
     elog *old = NULL;
-    int e = rn_adopt(nd->n, NULL, 0, &old);
+    int e = rn_adopt_log(nd->n, &old);
     if (e) return e;
     if (old) { elog_free(old); nd->lent = NULL; }
-    nd->applied = nd->facts = at;
+    nd->restoring = nd->facts = at;
+    nd->restore_due = w->now + (rng_hit(&w->r, 0.3) ? 0 : rng_in(&w->r, 1, 3000));
+    rn_hold_campaign(nd->n, 1);
+    nd->nowes = 0;
+    if (!(nd->stage = sc_new(&nd->ns, NULL))) die_oom();
+    dbuf name = {0};
+    for (int i = 0; !e && i < 2; i++) {
+        char role[3] = { 'f', (char)('0' + i), 0 }, to[24];
+        uint32_t len = stage_name(to, sizeof to, i);
+        bj_io io;
+        name.len = 0;
+        e = sst_data_name(nd->store, sst_latest_gen(nd->store), role, 2, &name);
+        if (!e) e = ns_open(&nd->disk, (const char *)name.data, (uint32_t)name.len, 0, &io);
+        if (!e) e = sc_add(nd->stage, &io, io.size(io.ctx), to, len, NULL);
+    }
+    dbuf_free(&name);
+    if (!e) e = sc_start(nd->stage);
+    say(w, "member %d takes the log of an install at %" PRIu64, nd->id, at);
+    return e;
+}
+
+/* replica_adopt_finish: the files take the live ones' names. */
+static int host_adopted(world *w, node *nd) {
+    static const char *const LIVE[2] = { LIVE_NAME, AUX_NAME };
+    for (int i = 0; i < 2; i++) {
+        char from[24];
+        stage_name(from, sizeof from, i);
+        int e = disk_replace(&nd->disk, from, LIVE[i]);
+        if (e) return e;
+    }
+    stage_drop(nd);
+    nd->applied = nd->restoring;
+    nd->restoring = 0;
+    rn_hold_campaign(nd->n, 0);
     nd->origin = 0;
     nd->hash = live_last(nd).hash;
-    nd->nowes = 0;
     w->t.installs++;
-    say(w, "member %d adopts an install at %" PRIu64, nd->id, at);
+    say(w, "member %d adopts an install at %" PRIu64, nd->id, nd->applied);
     check_state(w, nd, "an install");
     return BJ_OK;
 }
@@ -951,6 +994,7 @@ static int host_config(world *w, node *nd, const uint8_t *p, size_t n, uint64_t 
 }
 
 static int host_apply(world *w, node *nd) {
+    if (nd->restoring) return BJ_OK;
     while (nd->applied < rn_commit_index(nd->n) && nd->applied < elog_last_index(rn_log(nd->n))) {
         uint64_t i = nd->applied + 1, term; int type; const uint8_t *p; size_t n;
         int e = elog_get(rn_log(nd->n), i, &term, &type, &p, &n);
@@ -1121,6 +1165,8 @@ static void halted(world *w, node *nd, const char *doing, int e) {
 static void node_down(node *nd) {
     if (!nd->up) return;
     snap_drop(nd);
+    stage_drop(nd);
+    nd->restoring = 0;
     rn_free(nd->n);
     if (nd->lent) elog_free(nd->lent);
     sst_free(nd->store);
@@ -1378,7 +1424,15 @@ static void boot_joined(world *w, const uint8_t *members, uint32_t len) {
 /* One turn of the server's loop: replica_tick, then a pending adoption. */
 static void host_pass(world *w, node *nd) {
     int e = BJ_OK;
-    const int overtaken = rn_adopt_pending(nd->n) || rn_installing(nd->n);
+    if (nd->restoring) {
+        int copied = BJ_OK;
+        sc_step(nd->stage, w->now >= nd->restore_due ? UINT64_MAX : (uint64_t)rng_in(&w->r, 1, 400));
+        const int ready = sc_done(nd->stage, &copied) && w->now >= nd->restore_due &&
+                          !rn_adopt_pending(nd->n);
+        if (ready) halted(w, nd, "putting an install in place", copied ? copied : host_adopted(w, nd));
+        if (fell_over(w, nd)) return;
+    }
+    const int overtaken = nd->restoring || rn_adopt_pending(nd->n) || rn_installing(nd->n);
     if (nd->snap.gen && (overtaken || sst_latest_gen(nd->store) >= nd->snap.gen ||
                          elog_base_index(rn_log(nd->n)) >= nd->snap.at)) snap_abandon(nd);
     int copied = 0, copy_e = BJ_OK;

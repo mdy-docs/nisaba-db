@@ -354,29 +354,30 @@ int  replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
 void replica_close(replica *r);
 
 /*
- * A committed install is waiting to be put onto the live files, and the
- * transport is the one that has to orchestrate it -- the instance must
- * be CLOSED across the adoption (the restored files are the ones its
- * open collections are positioned in) and reopened after, and the
- * instance's lifetime is the transport's, not this file's.
+ * An install, in two halves, orchestrated by the transport because the
+ * second needs the instance CLOSED -- the files its collections are open in
+ * are replaced -- and the instance's lifetime is the transport's.
  *
- *     if (replica_adopt_pending(rep)) {
+ *     if (replica_adopt_pending(rep)) replica_adopt_begin(rep)
+ *     ... the member goes on being one ...
+ *     if (replica_adopt_ready(rep)) {
  *         victims = every database file, as "db/file", NUL-separated
  *         dbi_close(inst)
- *         replica_adopt(rep, victims, len)
+ *         replica_adopt_finish(rep, victims, len)
  *         inst = dbi_open(...)
  *         replica_set_instance(rep, inst)
  *     }
  *
- * replica_adopt runs the node's adoption (files restored, log rebased to
- * the boundary), then the bookkeeping that follows it here: the legacy
- * log and superseded generations are swept, and the applied floor moves
- * to the boundary. replica_set_instance re-registers the log reader on
- * the fresh instance, so a resumed change stream works across an
- * adoption exactly as it does across a restart.
+ * Nothing may be in the writer when begin is called, since the log it reads
+ * from is replaced; nor in the writer or a reader when finish is.
+ * replica_set_instance re-registers the log reader on the fresh instance,
+ * so a resumed change stream works across an adoption exactly as it does
+ * across a restart.
  */
 int  replica_adopt_pending(const replica *r);
-int  replica_adopt(replica *r, const char *victims, size_t victims_len);
+int  replica_adopt_begin(replica *r);
+int  replica_adopt_ready(const replica *r);
+int  replica_adopt_finish(replica *r, const char *victims, size_t victims_len);
 void replica_set_instance(replica *r, dbi *inst);
 
 /* Whether this node can take a write right now. */

@@ -196,8 +196,17 @@ the JavaScript host and backups read one as they always did.
   over and deletes it. The databases and the log are not affected, but start
   this version once before changing to another.
 
-Still to do: a member adopting an install copies all of it with its loop
-stopped, and an install or a backup still sends every byte.
+A member receiving one goes on being a member. Its log moves to the snapshot at
+once, so it takes and acknowledges entries and votes; the files are copied
+beside the live ones in the background; and the databases are closed only while
+the copies are renamed into place. Until then it applies nothing, does not
+stand for election, answers stale reads from the state it had, and `ping` says
+`restoring`. A crash in between restores the snapshot at the next start
+(`__restoring__.bj`). If the background copy fails, a full disk being the
+likely reason, the files are written in place with the loop stopped.
+
+Still to do: an install or a backup sends every byte, however much of it the
+other side already has.
 
 ## Standing debt
 

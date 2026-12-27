@@ -4063,6 +4063,7 @@ class Db {
 
   async open() {
     if (this.isOpen) throw new Error('Db is already open');
+    await ready(); // dbCatalogFile() is C's
     const handle = await this._provider.openFile(dbCatalogFile(), { create: true });
     this._catalog = new BPlusTree(handle, this._order);
     await this._catalog.open();

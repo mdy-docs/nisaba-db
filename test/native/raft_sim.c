@@ -332,6 +332,9 @@ typedef struct {
     owed      *owes;  size_t nowes, cowes;
     uint64_t  *asked; size_t nasked, casked;     /* requests still unanswered */
     readq      reads[8];
+    /* A snapshot begun and not yet committed: what it is of, and when its
+     * copy will have finished. Gone with the process. */
+    struct { uint64_t gen, at, term; int64_t due; dbuf files, config; } snap;
 } node;
 
 typedef enum { EV_MSG, EV_TIMEOUT, EV_PASS, EV_BOOT, EV_CLIENT, EV_ADMIN, EV_CHAOS, EV_HEAL_LINKS } ev_kind;
@@ -686,8 +689,16 @@ static void prune_logs(node *nd, uint64_t gen) {
     dbuf_free(&names); dbuf_free(&keep); dbuf_free(&old);
 }
 
-/* snapshot_take + compact_log_into. */
-static int host_snapshot(world *w, node *nd) {
+static void snap_drop(node *nd) {
+    dbuf_free(&nd->snap.files);
+    dbuf_free(&nd->snap.config);
+    memset(&nd->snap, 0, sizeof nd->snap);
+    if (nd->n) rn_hold_gen(nd->n, 0);
+}
+
+/* server/replica.c's snap_begin: the files as they stand, and who the
+ * members are. */
+static int snap_begin(world *w, node *nd) {
     elog *lg = rn_log(nd->n);
     uint64_t at = nd->applied, term = 0, gen = sst_next_gen(nd->store);
     int e = elog_term_at(lg, at, &term);
@@ -706,7 +717,7 @@ static int host_snapshot(world *w, node *nd) {
     bj_begin_object(cfg);
     bj_put_key(cfg, (const uint8_t *)"live", 4);
     bj_begin_array(cfg);
-    dbuf name = {0}, fbuf = {0}, cbuf = {0}, manifest = {0}, sweep = {0};
+    dbuf name = {0}, fbuf = {0}, cbuf = {0};
     for (int i = 0; i < 2; i++) {
         char role[3] = { 'f', (char)('0' + i), 0 };
         name.len = 0;
@@ -734,9 +745,26 @@ static int host_snapshot(world *w, node *nd) {
     bj_end_object(cfg);
     take_built(files, &fbuf);
     take_built(cfg, &cbuf);
-    if (!e) e = sst_manifest_encode(at, term, cbuf.data, (uint32_t)cbuf.len, fbuf.data,
-                                    (uint32_t)fbuf.len, &manifest);
-    name.len = 0;
+    dbuf_free(&name);
+    if (e) { dbuf_free(&fbuf); dbuf_free(&cbuf); return e; }
+    nd->snap.gen = gen;
+    nd->snap.at = at;
+    nd->snap.term = term;
+    nd->snap.files = fbuf;
+    nd->snap.config = cbuf;
+    nd->snap.due = w->now + (rng_hit(&w->r, 0.5) ? 0 : rng_in(&w->r, 1, 400));
+    rn_hold_gen(nd->n, gen);
+    return BJ_OK;
+}
+
+/* snap_commit + compact_log_into. */
+static int snap_commit(world *w, node *nd) {
+    elog *lg = rn_log(nd->n);
+    const uint64_t at = nd->snap.at, term = nd->snap.term, gen = nd->snap.gen;
+    dbuf name = {0}, manifest = {0}, sweep = {0};
+    int e = sst_manifest_encode(at, term, nd->snap.config.data, (uint32_t)nd->snap.config.len,
+                                nd->snap.files.data, (uint32_t)nd->snap.files.len, &manifest);
+    snap_drop(nd);
     if (!e) e = sst_manifest_name(nd->store, gen, &name);
     if (!e) e = write_whole(nd, &name, manifest.data, (uint32_t)manifest.len);
     if (!e) e = sst_adopt_committed(nd->store, gen, manifest.data, (uint32_t)manifest.len, &sweep);
@@ -760,7 +788,7 @@ static int host_snapshot(world *w, node *nd) {
     } else {
         elog_free(fresh);
     }
-    dbuf_free(&name); dbuf_free(&fbuf); dbuf_free(&cbuf); dbuf_free(&manifest); dbuf_free(&sweep);
+    dbuf_free(&name); dbuf_free(&manifest); dbuf_free(&sweep);
     return e;
 }
 
@@ -970,6 +998,7 @@ static void halted(world *w, node *nd, const char *doing, int e) {
 
 static void node_down(node *nd) {
     if (!nd->up) return;
+    snap_drop(nd);
     rn_free(nd->n);
     if (nd->lent) elog_free(nd->lent);
     sst_free(nd->store);
@@ -1205,9 +1234,13 @@ static void boot_joined(world *w, const uint8_t *members, uint32_t len) {
 /* One turn of the server's loop: replica_tick, then a pending adoption. */
 static void host_pass(world *w, node *nd) {
     int e = BJ_OK;
-    if (!rn_adopt_pending(nd->n) && !rn_installing(nd->n) && w->p.snap_every &&
-        nd->applied - elog_base_index(rn_log(nd->n)) >= w->p.snap_every) {
-        e = host_snapshot(w, nd);
+    const int overtaken = rn_adopt_pending(nd->n) || rn_installing(nd->n);
+    if (nd->snap.gen && (overtaken || sst_latest_gen(nd->store) >= nd->snap.gen ||
+                         elog_base_index(rn_log(nd->n)) >= nd->snap.at)) snap_drop(nd);
+    if (nd->snap.gen ? w->now >= nd->snap.due
+                     : !overtaken && w->p.snap_every &&
+                       nd->applied - elog_base_index(rn_log(nd->n)) >= w->p.snap_every) {
+        e = nd->snap.gen ? snap_commit(w, nd) : snap_begin(w, nd);
         if (fell_over(w, nd)) return;
         /* The server says so and tries again; so does this, and the
          * seed's recovery check is what notices one that never works. */

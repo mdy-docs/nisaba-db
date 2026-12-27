@@ -3,6 +3,7 @@
 
 #include "group.h"
 #include "applied.h"
+#include "snapcopy.h"
 #include "readers.h"   /* the threads that perform long reads */
 #include "writer.h"    /* the thread that performs applies */
 
@@ -157,6 +158,8 @@ typedef struct {
      */
     dbuf     parked;
     uint64_t wait_floor;
+    /* A `snapshot` request: answered once a generation covers this index. */
+    uint64_t snap_floor;
 } pending;
 
 /*
@@ -179,6 +182,18 @@ typedef struct {
     uint64_t from;              /* the conversation, peers.h's */
 } conversation;
 
+/*
+ * A snapshot between its two halves. What it is a snapshot OF was settled
+ * when it began -- the index, who the members were, and how much of each
+ * file counts -- and none of that moves while the bytes are copied.
+ */
+typedef struct {
+    snapcopy *copy;
+    uint64_t  gen, boundary, bterm;
+    dbuf      config;           /* { live, members }, as the manifest has it */
+    int       cancelled;
+} snapjob;
+
 struct replica {
     bj_ns     *ns;              /* borrowed */
     dbi       *inst;            /* borrowed */
@@ -190,6 +205,8 @@ struct replica {
     raft_node *node;
     sst       *store;           /* owned; the snapshot store's policy */
     uint64_t   snap_every;      /* applied entries between snapshots; 0 = never */
+    snapjob   *snap;            /* one begun and not yet committed, or NULL */
+    uint64_t   snap_retry_at;   /* not before this, after one failed */
     uint64_t   applied;
     /*
      * The pump's high-water mark: the highest index HANDED OVER -- to
@@ -351,10 +368,12 @@ struct replica {
 };
 
 /* The pump lives below the snapshot machinery, which needs its drained
- * form (snapshot_take's boundary argument says why); the role bookkeeping
+ * form (snap_begin's boundary argument says why); the role bookkeeping
  * lives beside the resumer, and the read path -- defined earlier -- has
  * to notice a mid-pass leadership arrival too. */
 static int apply_caught_up(replica *r);
+static int refuse(const replica *r, int code, dbuf *out);
+static int snapshot_answer_latest(replica *r, dbuf *out);
 static void note_role(replica *r);
 
 static conversation *conv_open(replica *r, uint64_t theirs, uint64_t from) {
@@ -946,19 +965,65 @@ static int compact_log_into(replica *r, uint64_t gen, uint64_t boundary,
     return BJ_OK;
 }
 
+/* Is this the one kind of database file that is rewritten in place? */
+static int is_journal(const uint8_t *name, size_t len) {
+    static const char tail[] = "-journal.bj";
+    const size_t n = sizeof tail - 1;
+    return len >= n && memcmp(name + len - n, tail, n) == 0;
+}
+
+/* Hand one live file to the copy: as much of it as there is now. */
+static int snap_add(replica *r, snapcopy *copy, const dbuf *live, const dbuf *gen_name) {
+    bj_io io;
+    int e = r->ns->open(r->ns->ctx, (const char *)live->data, (uint32_t)live->len, 0, &io);
+    if (e) return e;
+    const uint64_t size = io.size(io.ctx);
+    /* A collection's name may itself end like a journal's, so one that is
+     * too big to be a journal is copied as the data file it is. */
+    if (!is_journal(live->data, live->len) || size > (1u << 20))
+        return sc_add(copy, &io, size, (const char *)gen_name->data, (uint32_t)gen_name->len);
+    uint8_t *bytes = (uint8_t *)malloc(size ? (size_t)size : 1);
+    if (!bytes) e = BJ_ERR_OOM;
+    if (!e && io.read(io.ctx, 0, bytes, (uint32_t)size) != (int64_t)size) e = BJ_ERR_EOF;
+    if (io.close) io.close(io.ctx);
+    if (!e) e = sc_add_bytes(copy, bytes, (uint32_t)size,
+                             (const char *)gen_name->data, (uint32_t)gen_name->len);
+    free(bytes);
+    return e;
+}
+
+/* Let go of a snapshot, committed or not. One that was not leaves files no
+ * manifest names, which go now rather than at the next open. */
+static void snap_drop(replica *r, int committed) {
+    snapjob *j = r->snap;
+    if (!j) return;
+    r->snap = NULL;
+    rn_hold_gen(r->node, 0);
+    dbuf names = {0};
+    for (uint32_t i = 0; !committed && j->copy && i < sc_count(j->copy); i++) {
+        uint32_t len;
+        const char *name = sc_name(j->copy, i, &len);
+        if (dbuf_put(&names, (const uint8_t *)name, len) ||
+            dbuf_put(&names, (const uint8_t *)"", 1)) break;
+    }
+    sc_free(j->copy);           /* waits for it, so the files are ours again */
+    remove_all(r->ns, names.data, names.len);
+    dbuf_free(&names);
+    dbuf_free(&j->config);
+    free(j);
+}
+
 /*
- * One local snapshot: every database's files stream into a generation,
- * the manifest commits at the applied boundary, the log is compacted
- * through it, and everything superseded is swept. A failure part-way
- * leaves partial generation files with no manifest -- a generation that
- * never existed, swept at the next open -- and the log untouched.
+ * The first half of a local snapshot, and the only part that needs the
+ * engine still: settle what it is a snapshot of. Every database's files are
+ * opened and measured at the applied boundary, and the copying -- which is
+ * all of the time a snapshot takes -- goes on behind the writes that follow
+ * (snapcopy.h says why that is safe).
  *
- * Runs synchronously between turns of the transport's loop, so nothing
- * applies or is served mid-copy; the files it reads are exactly the
- * state at `applied`. The pause is the cost, and it is the same bargain
- * WalDb.snapshot() struck under its write chain.
+ * It used to copy here, between turns of the loop, and a leader with 50 MB
+ * to copy was silent for longer than an election timeout.
  */
-static int snapshot_take(replica *r) {
+static int snap_begin(replica *r) {
     /*
      * The writer drained first, results delivered: the boundary is
      * r->applied, the generation is the FILES, and the two must be the
@@ -968,28 +1033,26 @@ static int snapshot_take(replica *r) {
      */
     int e = apply_caught_up(r);
     if (e) return e;
-    uint64_t boundary = r->applied;
-    uint64_t bterm = 0;
-    e = elog_term_at(r->log, boundary, &bterm);
-    if (e) return e;
-    uint64_t gen = sst_next_gen(r->store);
+    snapjob *j = (snapjob *)calloc(1, sizeof *j);
+    if (!j) return BJ_ERR_OOM;
+    r->snap = j;
+    j->boundary = r->applied;
+    j->gen = sst_next_gen(r->store);
+    j->copy = sc_new(r->ns);
+    bj_builder *cfg = bj_builder_new();
+    dbuf dbs = {0}, names = {0}, gen_name = {0}, live_name = {0};
+    if (!j->copy || !cfg) e = BJ_ERR_OOM;
+    if (!e) e = elog_term_at(r->log, j->boundary, &j->bterm);
+    if (!e) e = dbi_list(r->inst, &dbs);
 
-    dbuf dbs = {0};
-    e = dbi_list(r->inst, &dbs);
-    if (e) { dbuf_free(&dbs); return e; }
-
-    bj_builder *files = bj_builder_new();
-    bj_builder *live = bj_builder_new();
-    if (!files || !live) {
-        bj_builder_free(files); bj_builder_free(live);
-        dbuf_free(&dbs);
-        return BJ_ERR_OOM;
-    }
-    e = bj_begin_array(files);
-    if (!e) e = bj_begin_array(live);
-
-    dbuf names = {0}, gen_name = {0}, live_name = {0};
-    uint32_t nrole = 0;
+    /* config: { live: [...], members: [...] } -- the map from roles back to
+     * the names the database opens, which is what an adoption (here or on a
+     * peer that was sent this generation) restores by; and who the members
+     * are, because the CONFIG entry that said so is about to be compacted
+     * away and a restart has nowhere else to read it. */
+    if (!e) e = bj_begin_object(cfg);
+    if (!e) e = bj_put_key(cfg, (const uint8_t *)"live", 4);
+    if (!e) e = bj_begin_array(cfg);
     cur c = { dbs.data, dbs.len, 0 };
     uint32_t ndb = 0;
     if (!e) e = array_begin(&c, &ndb);
@@ -1006,91 +1069,86 @@ static int snapshot_take(replica *r) {
             /* The node's transfer works over a fixed array of files
              * (RN_MAX_SNAP_FILES); a generation it could never serve is
              * refused here, whole, rather than committed and stuck. */
-            if (nrole >= RN_MAX_SNAP_FILES) { e = RAFT_ERR_CAPACITY; break; }
+            if (sc_count(j->copy) >= RN_MAX_SNAP_FILES) { e = RAFT_ERR_CAPACITY; break; }
             char role[16];
-            int rlen = snprintf(role, sizeof role, "f%u", nrole);
-
-            gen_name.len = 0;
-            e = sst_data_name(r->store, gen, role, (uint32_t)rlen, &gen_name);
-            if (e) break;
-            live_name.len = 0;
-            e = dbuf_put(&live_name, dn, dlen);
+            int rlen = snprintf(role, sizeof role, "f%u", sc_count(j->copy));
+            gen_name.len = live_name.len = 0;
+            e = sst_data_name(r->store, j->gen, role, (uint32_t)rlen, &gen_name);
+            if (!e) e = dbuf_put(&live_name, dn, dlen);
             if (!e) e = dbuf_put(&live_name, (const uint8_t *)"/", 1);
             if (!e) e = dbuf_put(&live_name, names.data + at, end - at);
-            if (e) break;
-
-            uint64_t size = 0;
-            uint32_t crc = 0;
-            e = copy_file(r->ns, (const char *)live_name.data, (uint32_t)live_name.len,
-                          (const char *)gen_name.data, (uint32_t)gen_name.len,
-                          &size, &crc);
-            if (e) break;
-
-            if (!e) e = bj_begin_object(files);
-            if (!e) e = bj_put_key(files, (const uint8_t *)"role", 4);
-            if (!e) e = bj_put_string(files, (const uint8_t *)role, (uint32_t)rlen);
-            if (!e) e = bj_put_key(files, (const uint8_t *)"name", 4);
-            if (!e) e = bj_put_string(files, gen_name.data, (uint32_t)gen_name.len);
-            if (!e) e = bj_put_key(files, (const uint8_t *)"size", 4);
-            if (!e) e = bj_put_int(files, (int64_t)size);
-            if (!e) e = bj_put_key(files, (const uint8_t *)"crc", 3);
-            if (!e) e = bj_put_int(files, (int64_t)crc);
-            if (!e) e = bj_end_object(files);
-
-            if (!e) e = bj_begin_object(live);
-            if (!e) e = bj_put_key(live, (const uint8_t *)"role", 4);
-            if (!e) e = bj_put_string(live, (const uint8_t *)role, (uint32_t)rlen);
-            if (!e) e = bj_put_key(live, (const uint8_t *)"name", 4);
-            if (!e) e = bj_put_string(live, live_name.data, (uint32_t)live_name.len);
-            if (!e) e = bj_end_object(live);
-
-            nrole++;
+            if (!e) e = snap_add(r, j->copy, &live_name, &gen_name);
+            if (!e) e = bj_begin_object(cfg);
+            if (!e) e = bj_put_key(cfg, (const uint8_t *)"role", 4);
+            if (!e) e = bj_put_string(cfg, (const uint8_t *)role, (uint32_t)rlen);
+            if (!e) e = bj_put_key(cfg, (const uint8_t *)"name", 4);
+            if (!e) e = bj_put_string(cfg, live_name.data, (uint32_t)live_name.len);
+            if (!e) e = bj_end_object(cfg);
             at = end + 1;
         }
     }
-    dbuf_free(&names);
-    dbuf_free(&gen_name);
-    dbuf_free(&live_name);
-    dbuf_free(&dbs);
-    if (!e) e = bj_end_array(files);
-    if (!e) e = bj_end_array(live);
-
-    /* config: { live: [...], members: [...] } -- the map from roles back to
-     * the names the database opens, which is what an adoption (here or on a
-     * peer that was sent this generation) restores by; and who the members
-     * are, because the CONFIG entry that said so is about to be compacted
-     * away and a restart has nowhere else to read it. */
-    dbuf manifest = {0};
+    if (!e) e = bj_end_array(cfg);
+    uint32_t mlen = 0;
+    const uint8_t *ms = members_of(r, &mlen);
+    if (!e && ms) e = bj_put_key(cfg, (const uint8_t *)"members", 7);
+    if (!e && ms) e = bj_put_raw(cfg, ms, mlen);
+    if (!e) e = bj_end_object(cfg);
     if (!e) {
-        size_t flen = 0, llen = 0;
+        size_t n = 0;
+        const uint8_t *d = bj_builder_data(cfg, &n);
+        e = d ? dbuf_put(&j->config, d, n) : BJ_ERR_STATE;
+    }
+    bj_builder_free(cfg);
+    dbuf_free(&dbs); dbuf_free(&names); dbuf_free(&gen_name); dbuf_free(&live_name);
+
+    if (!e) e = sc_start(j->copy);
+    if (e) { snap_drop(r, 0); return e; }
+    rn_hold_gen(r->node, j->gen);
+    return BJ_OK;
+}
+
+/*
+ * The second half, once the bytes are down: the manifest commits at the
+ * boundary the copy was begun at, the log is compacted through it -- the
+ * entries applied since are above it and are carried over -- and everything
+ * superseded is swept. A failure before the manifest leaves a generation
+ * that never existed, and the log untouched.
+ */
+static int snap_commit(replica *r) {
+    snapjob *j = r->snap;
+    const uint32_t nfiles = sc_count(j->copy);
+    bj_builder *files = bj_builder_new();
+    if (!files) return BJ_ERR_OOM;
+    int e = bj_begin_array(files);
+    for (uint32_t i = 0; !e && i < nfiles; i++) {
+        char role[16];
+        int rlen = snprintf(role, sizeof role, "f%u", i);
+        uint32_t nlen;
+        const char *name = sc_name(j->copy, i, &nlen);
+        e = bj_begin_object(files);
+        if (!e) e = bj_put_key(files, (const uint8_t *)"role", 4);
+        if (!e) e = bj_put_string(files, (const uint8_t *)role, (uint32_t)rlen);
+        if (!e) e = bj_put_key(files, (const uint8_t *)"name", 4);
+        if (!e) e = bj_put_string(files, (const uint8_t *)name, nlen);
+        if (!e) e = bj_put_key(files, (const uint8_t *)"size", 4);
+        if (!e) e = bj_put_int(files, (int64_t)sc_size(j->copy, i));
+        if (!e) e = bj_put_key(files, (const uint8_t *)"crc", 3);
+        if (!e) e = bj_put_int(files, (int64_t)sc_crc(j->copy, i));
+        if (!e) e = bj_end_object(files);
+    }
+    if (!e) e = bj_end_array(files);
+    dbuf manifest = {0}, mname = {0}, sweep = {0};
+    if (!e) {
+        size_t flen = 0;
         const uint8_t *fd = bj_builder_data(files, &flen);
-        const uint8_t *ld = bj_builder_data(live, &llen);
-        bj_builder *cfg = bj_builder_new();
-        if (!fd || !ld || !cfg) e = BJ_ERR_OOM;
-        if (!e) e = bj_begin_object(cfg);
-        if (!e) e = bj_put_key(cfg, (const uint8_t *)"live", 4);
-        if (!e) e = bj_put_raw(cfg, ld, (uint32_t)llen);
-        uint32_t mlen = 0;
-        const uint8_t *ms = members_of(r, &mlen);
-        if (!e && ms) e = bj_put_key(cfg, (const uint8_t *)"members", 7);
-        if (!e && ms) e = bj_put_raw(cfg, ms, mlen);
-        if (!e) e = bj_end_object(cfg);
-        if (!e) {
-            size_t clen = 0;
-            const uint8_t *cd = bj_builder_data(cfg, &clen);
-            if (!cd) e = BJ_ERR_STATE;
-            else e = sst_manifest_encode(boundary, bterm, cd, (uint32_t)clen,
-                                         fd, (uint32_t)flen, &manifest);
-        }
-        bj_builder_free(cfg);
+        e = fd ? sst_manifest_encode(j->boundary, j->bterm, j->config.data,
+                                     (uint32_t)j->config.len, fd, (uint32_t)flen, &manifest)
+               : BJ_ERR_OOM;
     }
     bj_builder_free(files);
-    bj_builder_free(live);
-    if (e) { dbuf_free(&manifest); return e; }
 
     /* Writing the manifest IS the commit. */
-    dbuf mname = {0};
-    e = sst_manifest_name(r->store, gen, &mname);
+    if (!e) e = sst_manifest_name(r->store, j->gen, &mname);
     if (!e) {
         bj_io io;
         e = r->ns->open(r->ns->ctx, (const char *)mname.data, (uint32_t)mname.len,
@@ -1100,14 +1158,14 @@ static int snapshot_take(replica *r) {
             if (!e && io.sync) e = io.sync(io.ctx);
             if (io.close) io.close(io.ctx);
             if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
+            /* Not committed, whatever reached the disk of it. */
+            if (e) r->ns->remove(r->ns->ctx, (const char *)mname.data, (uint32_t)mname.len);
         }
     }
-    dbuf_free(&mname);
-
-    dbuf sweep = {0};
-    if (!e) e = sst_adopt_committed(r->store, gen, manifest.data,
+    if (!e) e = sst_adopt_committed(r->store, j->gen, manifest.data,
                                     (uint32_t)manifest.len, &sweep);
-    dbuf_free(&manifest);
+    const uint64_t gen = j->gen, boundary = j->boundary, bterm = j->bterm;
+    snap_drop(r, !e);
 
     /* The log, through the boundary. After this line the old entries are
      * the store's business, and a resume from below the boundary is
@@ -1130,11 +1188,92 @@ static int snapshot_take(replica *r) {
         }
         dbuf_free(&listing); dbuf_free(&keep); dbuf_free(&prune);
         fprintf(stderr, "nisaba: snapshot %llu at index %llu (%u files); log compacted\n",
-                (unsigned long long)gen, (unsigned long long)boundary, nrole);
+                (unsigned long long)gen, (unsigned long long)boundary, nfiles);
         fflush(stderr);
     }
-    dbuf_free(&sweep);
+    dbuf_free(&manifest); dbuf_free(&mname); dbuf_free(&sweep);
     return e;
+}
+
+/* How much a member with no threads copies between turns of its loop, and
+ * how long one that failed waits before it tries again. */
+#define REPLICA_SNAP_SLICE (1024u * 1024u)
+#define REPLICA_SNAP_RETRY_MS 5000
+
+/* Is the state machine about to be replaced from outside? */
+static int snap_overtaken(const replica *r) {
+    return rn_adopt_pending(r->node) || rn_installing(r->node);
+}
+
+/* Every `snapshot` request that is still waiting, answered with `code`. */
+static int snap_refuse_waiters(replica *r, int code) {
+    for (int i = 0; i < REPLICA_MAX_PENDING; i++) {
+        pending *p = &r->waiting[i];
+        if (!p->used || p->done || !p->snap_floor) continue;
+        p->answer.len = 0;
+        int e = refuse(r, code, &p->answer);
+        if (e) return e;
+        p->done = 1;
+    }
+    return BJ_OK;
+}
+
+/*
+ * Once a tick: move a snapshot along, and begin one that is due.
+ *
+ * WHEN is this side's to decide, matching every other policy in this
+ * repository -- the engine runs no timers. Enough APPLIED entries since the
+ * log's base, or somebody asking. A failure says so once rather than every
+ * time, and keeps trying: a full disk that empties should not need a
+ * restart to notice.
+ */
+static int snap_pump(replica *r, uint64_t now) {
+    int se = BJ_OK;
+    if (r->snap) {
+        /* An install replaces the state this one is of. Its number is
+         * lower than the install's, so it must not commit afterwards. */
+        if (!r->snap->cancelled &&
+            (snap_overtaken(r) || sst_latest_gen(r->store) >= r->snap->gen ||
+             elog_base_index(r->log) >= r->snap->boundary)) {
+            r->snap->cancelled = 1;
+            sc_cancel(r->snap->copy);
+        }
+        sc_step(r->snap->copy, REPLICA_SNAP_SLICE);
+        int rc = 0;
+        if (sc_done(r->snap->copy, &rc)) {
+            if (r->snap->cancelled) snap_drop(r, 0);
+            else if (rc) { snap_drop(r, 0); se = rc; }
+            else se = snap_commit(r);
+            if (!se) r->said_snap_failed = 0;
+        }
+    }
+    if (snap_overtaken(r)) return snap_refuse_waiters(r, DC_ERR_NOT_CURRENT);
+
+    int wanted = r->snap_every && now >= r->snap_retry_at &&
+                 r->applied > elog_base_index(r->log) &&
+                 r->applied - elog_base_index(r->log) >= r->snap_every;
+    for (int i = 0; !se && i < REPLICA_MAX_PENDING; i++) {
+        pending *p = &r->waiting[i];
+        if (!p->used || p->done || !p->snap_floor) continue;
+        if (elog_base_index(r->log) < p->snap_floor || !sst_has_latest(r->store)) {
+            wanted = 1;
+            continue;
+        }
+        p->answer.len = 0;
+        int e = snapshot_answer_latest(r, &p->answer);
+        if (e) return e;
+        p->done = 1;
+    }
+    if (!se && wanted && !r->snap) se = snap_begin(r);
+    if (!se) return BJ_OK;
+
+    r->snap_retry_at = now + REPLICA_SNAP_RETRY_MS;
+    if (!r->said_snap_failed) {
+        r->said_snap_failed = 1;
+        fprintf(stderr, "replica: snapshot failed: %s\n", dc_strerror(se));
+        fflush(stderr);
+    }
+    return snap_refuse_waiters(r, se);
 }
 
 /* Scan the root for the store's generations and adopt the newest valid
@@ -1164,7 +1303,8 @@ static int store_scan_adopt(replica *r) {
 
         uint32_t np = sst_pending_count(r->store);
         if (np > RN_MAX_SNAP_FILES) continue;
-        double sizes[RN_MAX_SNAP_FILES];
+        double *sizes = (double *)malloc((np ? np : 1) * sizeof *sizes);
+        if (!sizes) return BJ_ERR_OOM;
         for (uint32_t k = 0; k < np; k++) {
             uint32_t nlen = 0;
             const char *pn = sst_pending_name(r->store, k, &nlen);
@@ -1175,7 +1315,9 @@ static int store_scan_adopt(replica *r) {
                 if (fio.close) fio.close(fio.ctx);
             }
         }
-        if (sst_confirm(r->store, sizes, np) == BJ_OK) break;
+        const int ce = sst_confirm(r->store, sizes, np);
+        free(sizes);
+        if (ce == BJ_OK) break;
     }
     dbuf_free(&listing);
     return BJ_OK;
@@ -2214,6 +2356,8 @@ void replica_close(replica *r) {
      * inside the engine. (Idle here by construction -- the handoff is
      * synchronous -- but the join is the proof, not the assumption.) */
     if (r->writer) { wr_close(r->writer); r->writer = NULL; }
+    /* And a copy under way: the next boot begins its own. */
+    snap_drop(r, 0);
     /* The instance outlives this call in some teardowns, and a reader
      * whose ctx has been freed must not be reachable from it. */
     if (r->inst) dbi_set_log(r->inst, NULL);
@@ -2346,6 +2490,8 @@ uint32_t replica_peer_count(const replica *r) {
 int replica_wait_ms(const replica *r, uint64_t now) {
     (void)now;
     if (!r) return REPLICA_TICK_MS;
+    /* A copy this thread is making itself is work that is ready now. */
+    if (r->snap && !sc_threaded(r->snap->copy)) return 0;
     /*
      * WORK THAT IS READY NOW IS NOT WORK TO SLEEP ON.
      *
@@ -3680,22 +3826,24 @@ static int snapshot_answer_latest(replica *r, dbuf *out) {
     return e;
 }
 
-/* Take one NOW: exactly what the --snapshot-entries trigger runs
- * (snapshot_take + log compaction), with the cadence moved to the
- * caller. Refused while an install is moving the state machine (-66,
- * retryable: the moment passes); idempotent when nothing has been
- * applied since the last boundary -- the committed generation already
- * IS the snapshot of this state, so it is the answer. */
-static int snapshot_take_now(replica *r, dbuf *out) {
-    if (rn_adopt_pending(r->node) || rn_installing(r->node))
-        return refuse(r, DC_ERR_NOT_CURRENT, out);
-    if (r->applied == 0)
-        return refuse(r, DC_ERR_SNAPSHOT_GONE, out);
-    if (r->applied == elog_base_index(r->log) && sst_has_latest(r->store))
+/* Take one NOW: what the --snapshot-entries trigger does, with the cadence
+ * moved to the caller, who is answered when it has committed (1: deferred)
+ * while everybody else goes on being served. Refused while an install is
+ * moving the state machine (-66, retryable: the moment passes); idempotent
+ * when nothing has been applied since the last boundary -- the committed
+ * generation already IS the snapshot of this state, so it is the answer. */
+static int snapshot_take_now(replica *r, pending *p, uint64_t client, dbuf *out) {
+    if (snap_overtaken(r)) return refuse(r, DC_ERR_NOT_CURRENT, out);
+    /* All of it, as this member stands: what the writer has yet to finish
+     * was committed before the asker asked. */
+    const uint64_t floor = r->submitted > r->applied ? r->submitted : r->applied;
+    if (floor == 0) return refuse(r, DC_ERR_SNAPSHOT_GONE, out);
+    if (floor <= elog_base_index(r->log) && sst_has_latest(r->store))
         return snapshot_answer_latest(r, out);
-    int se = snapshot_take(r);
-    if (se) return refuse(r, se, out);
-    return snapshot_answer_latest(r, out);
+    p->used = 1;
+    p->client = client;
+    p->snap_floor = floor;
+    return 1;
 }
 
 /* {gen, role, offset?} -> {ok:true, data, eof, size}: one bounded chunk
@@ -3912,7 +4060,7 @@ int replica_submit(replica *r, uint64_t client, const uint8_t *req, size_t len,
     /* Per-member, before the leader check (db_session.h says why). */
     if (kind == DBS_REQ_SNAPSHOT) {
         int e;
-        if (req_op_is(req, len, "snapshot"))            e = snapshot_take_now(r, out);
+        if (req_op_is(req, len, "snapshot"))            return snapshot_take_now(r, p, client, out);
         else if (req_op_is(req, len, "latestSnapshot")) e = snapshot_answer_latest(r, out);
         else                                            e = snapshot_read_file(r, req, len, out);
         return e ? e : 0;
@@ -4288,27 +4436,8 @@ static void resume_builds(replica *r) {
 int replica_tick(replica *r, uint64_t now) {
     if (!r) return BJ_ERR_STATE;
 
-    /*
-     * The compaction trigger: enough APPLIED entries since the log's
-     * base, and no adoption in flight (an install about to move the
-     * whole state machine makes a snapshot of the old one a wasted
-     * generation). Host-driven, matching every other policy in this
-     * repository -- the engine runs no timers, so WHEN to compact
-     * belongs to the side that has a clock, which is this one. A
-     * failure says so once rather than every tick, and keeps trying:
-     * a full disk that empties should not need a restart to notice.
-     */
-    if (r->snap_every && !rn_adopt_pending(r->node) && !rn_installing(r->node) &&
-        r->applied > elog_base_index(r->log) &&
-        r->applied - elog_base_index(r->log) >= r->snap_every) {
-        int se = snapshot_take(r);
-        if (se && !r->said_snap_failed) {
-            r->said_snap_failed = 1;
-            fprintf(stderr, "replica: snapshot failed: %s\n", dc_strerror(se));
-            fflush(stderr);
-        }
-        if (!se) r->said_snap_failed = 0;
-    }
+    int snap_e = snap_pump(r, now);
+    if (snap_e) return snap_e;
 
     /*
      * ONE WAVE PER TICK, for every request working through a round. This is
@@ -4358,7 +4487,7 @@ int replica_tick(replica *r, uint64_t now) {
         for (uint32_t i = 0; i < n; i++) {
             int kind = rn_effect_kind_at(r->node, i);
             if (kind == RN_EFFECT_NEEDS_SNAPSHOT) {
-                /* The log DOES compact now (snapshot_take, above), so a
+                /* The log DOES compact now (snap_pump), so a
                  * peer below the base is an expected state -- and the
                  * node serves it an install from the store, so this
                  * effect fires only when there is no adopted generation

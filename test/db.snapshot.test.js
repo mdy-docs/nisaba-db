@@ -331,13 +331,14 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a snapshot under load', 
 
   it('writes an install in place when it cannot be copied beside', async () => {
     await lagging(100);
-    /* Something no file can be created over, where the first copy goes. */
+    /* Something no file can be created over, where the first copy goes. The
+     * install clears it away after: a directory is a database, and this is
+     * one the snapshot does not have. */
     fs.mkdirSync(path.join(dirOf(3), '__stage__-0.bj', 'in-the-way'), { recursive: true });
     const p = await start(3, 0);
     await adopted(p);
     const c = await connect(3);
     expect(p.log).toContain('copying it now');
-    fs.rmSync(path.join(dirOf(3), '__stage__-0.bj'), { recursive: true });
     await holds(c, 100);
   }, 60000);
 });

@@ -1516,7 +1516,11 @@ this.
   `commit 23232` against `last 23177`). An index below the log's *base* is a
   different matter and still halts: that is state the member needs and nothing
   can supply.
-  An interrupted restore is recoverable because it is written down:
+
+  **The restore is not atomic, so it says when it is under way.** It
+  removes every live file and then copies the generation's back, and a crash
+  inside it leaves a directory that is neither state. That is recoverable
+  because it is written down:
   `__restoring__.bj` is synced at the root before the first file is removed
   and goes only when the last is durable, and a boot that finds it restores
   again whatever the floor says. The floor alone cannot be asked. It is a

@@ -70,7 +70,7 @@
  * from below the base is refused with -68 instead of being a code path
  * nothing could reach, and WHICH LOG TO OPEN at startup becomes a rule
  * rather than a constant: the store's newest log that opens, else the
- * legacy __wal__.bj (the naming src/db-wal.js wrote down first).
+ * legacy __wal__.bj.
  */
 #ifndef NISABA_SERVER_REPLICA_H
 #define NISABA_SERVER_REPLICA_H

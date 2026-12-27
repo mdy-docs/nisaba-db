@@ -21,9 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The log, when no snapshot generation has been adopted. The same name
- * src/db-wal.js opens, so a database written by one host is a database
- * the other can serve. */
+/* The log, when no snapshot generation has been adopted. */
 #define REPLICA_WAL "__wal__.bj"
 
 /* The snapshot store's file prefix: "__snap__-<gen>-<role>.bj" and kin,

@@ -41,5 +41,4 @@ engine/jsabi/db_bulk_wasm.c
 engine/jsabi/db_catalog_wasm.c
 engine/jsabi/db_wasm.c
 engine/jsabi/db_agg_wasm.c
-engine/src/db_wal_wasm.c
 engine/jsabi/db_currentdate_wasm.c

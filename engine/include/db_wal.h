@@ -5,9 +5,8 @@
  * A WAL entry must replay to the identical state on any replica and after
  * any crash, so every source of nondeterminism has to be resolved BEFORE
  * the entry is logged: the clock, the id generator, and — the one that
- * matters here — which documents a filter matches. src/db-wal.js has
- * always done that, but it did it in JavaScript, which meant the rules
- * lived in two places and one of them ran the query twice.
+ * matters here — which documents a filter matches. The planner
+ * here is the one place that does it.
  *
  * WHAT MOVED, AND WHY IT IS NOT JUST A PORT
  *
@@ -115,8 +114,8 @@ extern "C" {
  *
  * The three DDL opcodes are logged (so replicas and crash replay perform
  * them too) and applied idempotently rather than under the appliedIndex
- * guard — see src/db-wal.js's _applyCommand for that reasoning, which is
- * unchanged.
+ * guard: an index build commits the catalog and the index's files but not
+ * the primary tree, so a staged applied index would not persist with it.
  *
  * INDEX_BEGIN and INDEX_CHUNK are the STAGED equality-index build
  * (db_session.h's dbs_index_begin/dbs_index_chunk): one build becomes a
@@ -222,8 +221,7 @@ int dc_wal_plan_build(dc_collection *c, const char *coll, uint32_t coll_len,
 int dc_wal_plan_outcome(const dc_wal_plan *p);
 
 /* The commands, in the order they must be appended -- one log entry each,
- * because one entry is one collection commit (src/db-wal.js's top
- * comment). dc_wal_plan_cmd returns NULL for an out-of-range index. The
+ * because one entry is one collection commit. dc_wal_plan_cmd returns NULL for an out-of-range index. The
  * returned pointer is owned by the plan and dies with it. */
 uint32_t dc_wal_plan_count(const dc_wal_plan *p);
 const uint8_t *dc_wal_plan_cmd(const dc_wal_plan *p, uint32_t i, uint32_t *len);

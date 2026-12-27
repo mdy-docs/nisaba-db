@@ -54,8 +54,8 @@ static int plan_push(dc_wal_plan *p, const uint8_t *cmd, size_t len) {
  * Build one command and append it to the plan. `id` (a VALUE-form scalar
  * span, {NULL,0} where the opcode carries none), `a` and `b` carry
  * whatever the opcode's shape needs -- see the table in db_wal.h. Field
- * order is c, op, then the payload, matching what src/db-wal.js used to
- * encode so an existing log still decodes the same way for the opcodes
+ * order is c, op, then the payload, matching what the first
+ * version of the log had, so an existing log still decodes the same way for the opcodes
  * that survived. The `id` field widened from an OID to any admissible id
  * scalar in format v2; v2 entries live in v2-stamped databases.
  */

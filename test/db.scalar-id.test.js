@@ -136,41 +136,6 @@ describe('scalar _id: secondary indexes', () => {
     await db.close();
   });
 
-  it('a staged build backfills scalar-keyed documents, cursor and all', async () => {
-    /*
-     * The backfill cursor is a stored id: each chunk records the last
-     * document it reached so the next resumes after it. In version 1 that
-     * was twelve raw bytes in the catalog entry; it is a value form now,
-     * and a chunk that cannot record where it got to either loops or
-     * skips the rest of the collection.
-     *
-     * k is deliberately small so the cursor is written and re-read many
-     * times, crossing every type boundary on the way.
-     */
-    const db = await openDb();
-    const c = await db.collection('things');
-    for (let i = 0; i < 12; i++) {
-      const _id = i % 3 === 0 ? `s-${i}` : (i % 3 === 1 ? i : new Date(1700000000000 + i));
-      await c.insertOne({ _id, team: i % 2 ? 'core' : 'ops' });
-    }
-
-    const name = await c.indexBegin({ team: 1 });
-    let rounds = 0, advanced = 0;
-    for (;;) {
-      const step = await c.indexChunk(name, 2);
-      advanced += step.advanced;
-      if (step.done) break;
-      expect(++rounds, 'the build never finished').toBeLessThan(50);
-    }
-    expect(advanced).toBe(12);       // every document, exactly once
-    expect(rounds).toBeGreaterThan(1); // and the cursor really was resumed
-
-    const core = await c.findByIndex('team_1', ['core']);
-    expect(core).toHaveLength(6);
-    expect(core.every((d) => d.team === 'core')).toBe(true);
-    await db.close();
-  });
-
   it('a text index resolves its refs back to scalar-keyed documents', async () => {
     // A text index names documents by a ref string of its own rather than
     // by a composite key, so it has its own spelling of an id to get

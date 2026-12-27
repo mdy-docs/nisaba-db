@@ -52,8 +52,8 @@ export interface ObjectStore {
  * existing annotation still resolves. Prefer `ObjectStore`. */
 export type S3Client = ObjectStore;
 
-/** The canonical snapshot prefix -- the C server's REPLICA_SNAP_PREFIX
- * and the JS WAL host's SNAP_PREFIX, verbatim. */
+/** The canonical snapshot prefix -- the C server's REPLICA_SNAP_PREFIX,
+ * verbatim. */
 export const SNAP_PREFIX: string;
 
 /** zlib CRC-32 (bjfile's polynomial), chainable from 0. */

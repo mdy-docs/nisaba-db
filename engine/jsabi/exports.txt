@@ -32,7 +32,6 @@ _dnw_len
 _dvw_new
 _dvw_free
 _dvw_strerror
-_dvw_is_deterministic
 _dvw_strerror_len
 _dvw_check_collection_name
 _dvw_check_db_name
@@ -131,28 +130,5 @@ _dcw_out_free
 _dcw_out_ptr
 _dcw_out_len
 
-# WAL command grammar and planner (db_wal.h)
-_walw_plan
-_walw_plan_free
-_walw_outcome
-_walw_count
-_walw_cmd_ptr
-_walw_cmd_len
-_walw_preimage_ptr
-_walw_preimage_len
-_walw_target_id
-_walw_parse
-_walw_apply
-_walw_result_ptr
-_walw_result_len
-_walw_result_free
-_walw_is_document
-
-_dcw_collection_add_index_staged
 _dcw_collection_index_set_building
-_dcw_collection_index_is_building
-_dcw_backfill_step
-_catw_index_building_set
-_catw_index_building_get
-_walw_target_id_len
 _catw_migrate_execute

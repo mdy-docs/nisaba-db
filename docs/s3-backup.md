@@ -114,10 +114,11 @@ log. A single-database `nisaba/wal` root is not: see
 - **`connectWal`**: its log held one database's commands, which a server does
   not read. Open it once with the version that wrote it and close it, which
   leaves every logged write in the database's own files. After that, `connect`
-  opens the directory without a log. To put the data in a server, copy the
-  documents into one through its client. Do not move the files under a
-  server started with `--raft`: they record log positions its new log has not
-  reached, and its writes wait until it has.
+  opens the directory without a log. To serve it, move the database's own
+  files (not `__wal__.bj` or `__snap__*`) into a subdirectory named for the
+  database, in an otherwise empty directory, and run `nisaba-server --raft 1`
+  there. The files record log positions the new log has not reached, so the
+  server starts its log from where they are and says so.
 
 ## The wire ops
 

@@ -12,6 +12,13 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* And past POSIX for one thing: when a file was created. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include "instns.h"
 
@@ -76,6 +83,14 @@ static int32_t in_open(void *ctx, const char *name, uint32_t name_len,
         path[slash] = '/';
     }
 
+    if (flags & BJ_NS_TRUNC) {
+        struct stat st;
+        if (fstatat(((idir *)ctx)->rootfd, path, &st, 0) == 0 && st.st_nlink > 1) {
+            if (unlinkat(((idir *)ctx)->rootfd, path, 0) != 0) return BJ_ERR_STATE;
+            oflags |= O_CREAT;
+        }
+    }
+
 #ifdef __wasi__
     /* bjio_posix.c explains this dance: legacy preview1 grants FD_WRITE
      * only to an open that CREATES, so ask for a creation we prove is a
@@ -129,6 +144,44 @@ static int32_t in_sync(void *ctx) {
         return BJ_ERR_STATE;
     }
     return BJ_OK;
+}
+
+int instns_link(bj_ns *ns, const char *from, uint32_t from_len,
+                const char *to, uint32_t to_len) {
+    char a[INAME_MAX], b[INAME_MAX];
+    int slash;
+    int e = name_to_cstr(from, from_len, a, &slash);
+    if (!e) e = name_to_cstr(to, to_len, b, &slash);
+    if (e) return e;
+    const int fd = ((idir *)ns->ctx)->rootfd;
+    return linkat(fd, a, fd, b, 0) == 0 ? BJ_OK : BJ_ERR_STATE;
+}
+
+int instns_ident(const bj_ns *ns, const char *name, uint32_t name_len, inst_ident *out) {
+    char path[INAME_MAX];
+    int slash;
+    memset(out, 0, sizeof *out);
+    if (name_to_cstr(name, name_len, path, &slash)) return 0;
+    const int fd = ((const idir *)ns->ctx)->rootfd;
+#if defined(__APPLE__)
+    struct stat st;
+    if (fstatat(fd, path, &st, 0) != 0) return 0;
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->sec = (uint64_t)st.st_birthtimespec.tv_sec;
+    out->nsec = (uint64_t)st.st_birthtimespec.tv_nsec;
+#elif defined(__linux__) && defined(STATX_BTIME)
+    struct statx st;
+    if (statx(fd, path, 0, STATX_INO | STATX_BTIME, &st) != 0 ||
+        !(st.stx_mask & STATX_BTIME)) return 0;
+    out->dev = (uint64_t)st.stx_dev_major << 32 | st.stx_dev_minor;
+    out->ino = st.stx_ino;
+    out->sec = (uint64_t)st.stx_btime.tv_sec;
+    out->nsec = st.stx_btime.tv_nsec;
+#else
+    (void)fd;
+#endif
+    return out->ino != 0 && out->sec != 0;
 }
 
 int instns_open(int rootfd, bj_ns *out) {

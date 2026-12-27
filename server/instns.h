@@ -32,4 +32,24 @@
 int  instns_open(int rootfd, bj_ns *out);
 void instns_free(bj_ns *ns);
 
+/*
+ * Give a file a second name (snapcopy.h's sc_link). BJ_ERR_STATE where the
+ * filesystem has no such thing.
+ *
+ * Opening with BJ_NS_TRUNC respects it: a file that has another name is
+ * replaced rather than emptied, so what is written under one name can never
+ * be the end of what is kept under the other.
+ */
+int instns_link(bj_ns *ns, const char *from, uint32_t from_len,
+                const char *to, uint32_t to_len);
+
+/*
+ * Which file a name stands for, so that a later one of the same name can be
+ * told from it. The creation time is what makes it an identity: a number
+ * alone is used again as soon as its file is deleted. Returns 0 where that
+ * cannot be had, and then nothing is known.
+ */
+typedef struct { uint64_t dev, ino, sec, nsec; } inst_ident;
+int instns_ident(const bj_ns *ns, const char *name, uint32_t name_len, inst_ident *out);
+
 #endif /* NISABA_SERVER_INSTNS_H */

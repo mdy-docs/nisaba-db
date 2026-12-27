@@ -4,6 +4,7 @@
 #include "group.h"
 #include "applied.h"
 #include "snapcopy.h"
+#include "instns.h"     /* a file's second name, and which file a name is */
 #include "readers.h"   /* the threads that perform long reads */
 #include "writer.h"    /* the thread that performs applies */
 
@@ -191,8 +192,18 @@ typedef struct {
     snapcopy *copy;
     uint64_t  gen, boundary, bterm;
     dbuf      config;           /* { live, members }, as the manifest has it */
+    struct origin *from;        /* what each file is a copy of, in order */
     int       cancelled;
 } snapjob;
+
+/* Which live file the store's latest generation holds the beginning of, and
+ * how many snapshots running that has been taken on trust. */
+typedef struct origin {
+    char      *name;            /* "db/file" */
+    inst_ident id;
+    int        known;
+    int        age;
+} origin;
 
 struct replica {
     bj_ns     *ns;              /* borrowed */
@@ -206,6 +217,8 @@ struct replica {
     sst       *store;           /* owned; the snapshot store's policy */
     uint64_t   snap_every;      /* applied entries between snapshots; 0 = never */
     snapjob   *snap;            /* one begun and not yet committed, or NULL */
+    origin    *origins;         /* by name; of the latest generation, if ours */
+    uint32_t   n_origins;
     uint64_t   snap_retry_at;   /* not before this, after one failed */
     uint64_t   applied;
     /*
@@ -972,8 +985,141 @@ static int is_journal(const uint8_t *name, size_t len) {
     return len >= n && memcmp(name + len - n, tail, n) == 0;
 }
 
+/* ---- what the last snapshot already has of each file --------------------- */
+
+/* After so many snapshots on trust a file is compared whole with its copy
+ * again, and copied afresh if they differ. It is what finds a copy that has
+ * gone bad on the disk: sharing it would otherwise pass the damage on for as
+ * long as the file lived. */
+#define REPLICA_TRUST_MAX 16
+
+static void origins_free(origin *o, uint32_t n) {
+    for (uint32_t i = 0; o && i < n; i++) free(o[i].name);
+    free(o);
+}
+static void origins_forget(replica *r) {
+    origins_free(r->origins, r->n_origins);
+    r->origins = NULL;
+    r->n_origins = 0;
+}
+static int origin_cmp(const void *a, const void *b) {
+    return strcmp(((const origin *)a)->name, ((const origin *)b)->name);
+}
+
+/* One file of the latest generation: its live name, and its copy's. */
+typedef struct {
+    const uint8_t *role, *live;
+    uint32_t role_len, live_len;
+    uint64_t size, crc;
+} heldfile;
+
+static int span_cmp(const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn) {
+    int c = memcmp(a, b, an < bn ? an : bn);
+    return c ? c : (an > bn) - (an < bn);
+}
+static int held_by_role(const void *a, const void *b) {
+    const heldfile *x = (const heldfile *)a, *y = (const heldfile *)b;
+    return span_cmp(x->role, x->role_len, y->role, y->role_len);
+}
+static int held_by_live(const void *a, const void *b) {
+    const heldfile *x = (const heldfile *)a, *y = (const heldfile *)b;
+    return span_cmp(x->live, x->live_len, y->live, y->live_len);
+}
+
+/* A field of a manifest's record: a string, or a number. */
+static int rec_text(const uint8_t *o, size_t len, const char *key,
+                    const uint8_t **s, uint32_t *slen) {
+    const uint8_t *v; size_t vlen; int f = 0;
+    if (obj_get_field(o, len, (const uint8_t *)key, (uint32_t)strlen(key), &v, &vlen, &f) || !f)
+        return SST_ERR_MANIFEST;
+    cur c = { v, vlen, 0 };
+    return take_string(&c, s, slen) ? SST_ERR_MANIFEST : BJ_OK;
+}
+static int rec_u64(const uint8_t *o, size_t len, const char *key, uint64_t *out) {
+    const uint8_t *v; size_t vlen; int f = 0;
+    if (obj_get_field(o, len, (const uint8_t *)key, (uint32_t)strlen(key), &v, &vlen, &f) || !f)
+        return SST_ERR_MANIFEST;
+    cur c = { v, vlen, 0 };
+    return read_u64(&c, out) ? SST_ERR_MANIFEST : BJ_OK;
+}
+
+/*
+ * The latest generation's files, sorted by live name. `latest` holds the
+ * bytes they point into. None is a perfectly good answer: whatever is wrong
+ * with the last snapshot, the next one is only slower for it.
+ */
+static heldfile *held_files(replica *r, dbuf *latest, uint32_t *count) {
+    int has = 0, f = 0;
+    *count = 0;
+    if (sst_latest(r->store, latest, &has) || !has) return NULL;
+    const uint8_t *files, *config, *live; size_t flen, clen, llen;
+    if (obj_get_field(latest->data, latest->len, (const uint8_t *)"files", 5, &files, &flen, &f) ||
+        !f ||
+        obj_get_field(latest->data, latest->len, (const uint8_t *)"config", 6, &config, &clen, &f) ||
+        !f ||
+        obj_get_field(config, clen, (const uint8_t *)"live", 4, &live, &llen, &f) || !f) return NULL;
+    cur c = { files, flen, 0 }, lc = { live, llen, 0 };
+    uint32_t n = 0, nl = 0, kept = 0;
+    if (array_begin(&c, &n) || !n || n > RN_MAX_SNAP_FILES || array_begin(&lc, &nl)) return NULL;
+    heldfile *h = (heldfile *)calloc(n, sizeof *h);
+    if (!h) return NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *o = c.d + c.pos;
+        const size_t start = c.pos;
+        if (skip_value(&c) || rec_text(o, c.pos - start, "role", &h[i].role, &h[i].role_len) ||
+            rec_u64(o, c.pos - start, "size", &h[i].size) ||
+            rec_u64(o, c.pos - start, "crc", &h[i].crc)) { free(h); return NULL; }
+    }
+    qsort(h, n, sizeof *h, held_by_role);
+    for (uint32_t i = 0; i < nl; i++) {
+        const uint8_t *o = lc.d + lc.pos;
+        const size_t start = lc.pos;
+        heldfile key = {0};
+        const uint8_t *name; uint32_t name_len;
+        if (skip_value(&lc) || rec_text(o, lc.pos - start, "role", &key.role, &key.role_len) ||
+            rec_text(o, lc.pos - start, "name", &name, &name_len)) { free(h); return NULL; }
+        heldfile *at = (heldfile *)bsearch(&key, h, n, sizeof *h, held_by_role);
+        if (at) { at->live = name; at->live_len = name_len; }
+    }
+    for (uint32_t i = 0; i < n; i++) if (h[i].live) h[kept++] = h[i];
+    qsort(h, kept, sizeof *h, held_by_live);
+    *count = kept;
+    return h;
+}
+
+/* Note which file `live` is, and offer its copy in the last snapshot. *has
+ * is whether there is one. */
+static int snap_base(replica *r, const heldfile *held, uint32_t nheld, const dbuf *live,
+                     origin *o, dbuf *base_name, sc_base *base, int *has) {
+    *has = 0;
+    o->name = (char *)malloc(live->len + 1);
+    if (!o->name) return BJ_ERR_OOM;
+    memcpy(o->name, live->data, live->len);
+    o->name[live->len] = '\0';
+    o->known = instns_ident(r->ns, o->name, (uint32_t)live->len, &o->id);
+
+    heldfile key = { .live = live->data, .live_len = (uint32_t)live->len };
+    const heldfile *h = nheld ? (const heldfile *)bsearch(&key, held, nheld, sizeof *held,
+                                                          held_by_live) : NULL;
+    if (!h) return BJ_OK;
+    base_name->len = 0;
+    int e = sst_data_name(r->store, sst_latest_gen(r->store), (const char *)h->role,
+                          h->role_len, base_name);
+    if (e) return e;
+    const origin *was = r->n_origins
+        ? (const origin *)bsearch(o, r->origins, r->n_origins, sizeof *was, origin_cmp) : NULL;
+    const int trusted = was && was->known && o->known && was->age < REPLICA_TRUST_MAX &&
+                        memcmp(&was->id, &o->id, sizeof o->id) == 0;
+    o->age = trusted ? was->age + 1 : 0;
+    *base = (sc_base){ (const char *)base_name->data, (uint32_t)base_name->len,
+                       h->size, (uint32_t)h->crc, trusted };
+    *has = 1;
+    return BJ_OK;
+}
+
 /* Hand one live file to the copy: as much of it as there is now. */
-static int snap_add(replica *r, snapcopy *copy, const dbuf *live, const dbuf *gen_name) {
+static int snap_add(replica *r, snapcopy *copy, const dbuf *live, const dbuf *gen_name,
+                    const sc_base *base) {
     bj_io io;
     int e = r->ns->open(r->ns->ctx, (const char *)live->data, (uint32_t)live->len, 0, &io);
     if (e) return e;
@@ -981,7 +1127,8 @@ static int snap_add(replica *r, snapcopy *copy, const dbuf *live, const dbuf *ge
     /* A collection's name may itself end like a journal's, so one that is
      * too big to be a journal is copied as the data file it is. */
     if (!is_journal(live->data, live->len) || size > (1u << 20))
-        return sc_add(copy, &io, size, (const char *)gen_name->data, (uint32_t)gen_name->len);
+        return sc_add(copy, &io, size, (const char *)gen_name->data, (uint32_t)gen_name->len,
+                      base);
     uint8_t *bytes = (uint8_t *)malloc(size ? (size_t)size : 1);
     if (!bytes) e = BJ_ERR_OOM;
     if (!e && io.read(io.ctx, 0, bytes, (uint32_t)size) != (int64_t)size) e = BJ_ERR_EOF;
@@ -999,16 +1146,9 @@ static void snap_drop(replica *r, int committed) {
     if (!j) return;
     r->snap = NULL;
     rn_hold_gen(r->node, 0);
-    dbuf names = {0};
-    for (uint32_t i = 0; !committed && j->copy && i < sc_count(j->copy); i++) {
-        uint32_t len;
-        const char *name = sc_name(j->copy, i, &len);
-        if (dbuf_put(&names, (const uint8_t *)name, len) ||
-            dbuf_put(&names, (const uint8_t *)"", 1)) break;
-    }
-    sc_free(j->copy);           /* waits for it, so the files are ours again */
-    remove_all(r->ns, names.data, names.len);
-    dbuf_free(&names);
+    if (!committed) sc_abandon(j->copy);
+    origins_free(j->from, j->copy ? sc_count(j->copy) : 0);
+    sc_free(j->copy);
     dbuf_free(&j->config);
     free(j);
 }
@@ -1038,10 +1178,14 @@ static int snap_begin(replica *r) {
     r->snap = j;
     j->boundary = r->applied;
     j->gen = sst_next_gen(r->store);
-    j->copy = sc_new(r->ns);
+    j->copy = sc_new(r->ns, instns_link);
+    j->from = (origin *)calloc(RN_MAX_SNAP_FILES, sizeof *j->from);
+    dbuf latest = {0}, base_name = {0};
+    uint32_t nheld = 0;
+    heldfile *held = held_files(r, &latest, &nheld);
     bj_builder *cfg = bj_builder_new();
     dbuf dbs = {0}, names = {0}, gen_name = {0}, live_name = {0};
-    if (!j->copy || !cfg) e = BJ_ERR_OOM;
+    if (!j->copy || !j->from || !cfg) e = BJ_ERR_OOM;
     if (!e) e = elog_term_at(r->log, j->boundary, &j->bterm);
     if (!e) e = dbi_list(r->inst, &dbs);
 
@@ -1077,7 +1221,12 @@ static int snap_begin(replica *r) {
             if (!e) e = dbuf_put(&live_name, dn, dlen);
             if (!e) e = dbuf_put(&live_name, (const uint8_t *)"/", 1);
             if (!e) e = dbuf_put(&live_name, names.data + at, end - at);
-            if (!e) e = snap_add(r, j->copy, &live_name, &gen_name);
+            sc_base base;
+            int shares = 0;
+            origin *o = &j->from[sc_count(j->copy)];
+            if (!e) e = snap_base(r, held, nheld, &live_name, o, &base_name, &base, &shares);
+            if (!e) e = snap_add(r, j->copy, &live_name, &gen_name, shares ? &base : NULL);
+            if (e) { free(o->name); o->name = NULL; }
             if (!e) e = bj_begin_object(cfg);
             if (!e) e = bj_put_key(cfg, (const uint8_t *)"role", 4);
             if (!e) e = bj_put_string(cfg, (const uint8_t *)role, (uint32_t)rlen);
@@ -1100,6 +1249,7 @@ static int snap_begin(replica *r) {
     }
     bj_builder_free(cfg);
     dbuf_free(&dbs); dbuf_free(&names); dbuf_free(&gen_name); dbuf_free(&live_name);
+    free(held); dbuf_free(&latest); dbuf_free(&base_name);
 
     if (!e) e = sc_start(j->copy);
     if (e) { snap_drop(r, 0); return e; }
@@ -1165,6 +1315,14 @@ static int snap_commit(replica *r) {
     if (!e) e = sst_adopt_committed(r->store, j->gen, manifest.data,
                                     (uint32_t)manifest.len, &sweep);
     const uint64_t gen = j->gen, boundary = j->boundary, bterm = j->bterm;
+    const uint64_t written = sc_written(j->copy);
+    if (!e) {
+        origins_forget(r);
+        r->origins = j->from;
+        r->n_origins = nfiles;
+        j->from = NULL;
+        qsort(r->origins, nfiles, sizeof *r->origins, origin_cmp);
+    }
     snap_drop(r, !e);
 
     /* The log, through the boundary. After this line the old entries are
@@ -1187,8 +1345,9 @@ static int snap_commit(replica *r) {
             remove_all(r->ns, prune.data, prune.len);
         }
         dbuf_free(&listing); dbuf_free(&keep); dbuf_free(&prune);
-        fprintf(stderr, "nisaba: snapshot %llu at index %llu (%u files); log compacted\n",
-                (unsigned long long)gen, (unsigned long long)boundary, nfiles);
+        fprintf(stderr, "nisaba: snapshot %llu at index %llu (%u files, %llu bytes"
+                " written); log compacted\n", (unsigned long long)gen,
+                (unsigned long long)boundary, nfiles, (unsigned long long)written);
         fflush(stderr);
     }
     dbuf_free(&manifest); dbuf_free(&mname); dbuf_free(&sweep);
@@ -1298,25 +1457,30 @@ static int store_scan_adopt(replica *r) {
         int ok = bytes && io.read(io.ctx, 0, bytes, (uint32_t)sz) == (int64_t)sz;
         if (io.close) io.close(io.ctx);
         int te = ok ? sst_try_manifest(r->store, i, bytes, (uint32_t)sz) : SST_ERR_MANIFEST;
-        free(bytes);
-        if (te != BJ_OK) continue;
-
-        uint32_t np = sst_pending_count(r->store);
-        if (np > RN_MAX_SNAP_FILES) continue;
+        uint32_t np = te == BJ_OK ? sst_pending_count(r->store) : 0;
+        if (te != BJ_OK || np > RN_MAX_SNAP_FILES) { free(bytes); continue; }
         double *sizes = (double *)malloc((np ? np : 1) * sizeof *sizes);
-        if (!sizes) return BJ_ERR_OOM;
+        uint64_t *want = (uint64_t *)malloc((np ? np : 1) * sizeof *want);
+        /* A crash while a later snapshot was being added to this one's files
+         * left them longer than they were: not damage, and not a reason to
+         * pass the generation over (snapcopy.h). */
+        const int known = want && sc_manifest_sizes(bytes, (uint32_t)sz, want, np) == (int64_t)np;
+        free(bytes);
+        if (!sizes) { free(want); dbuf_free(&listing); return BJ_ERR_OOM; }
         for (uint32_t k = 0; k < np; k++) {
             uint32_t nlen = 0;
             const char *pn = sst_pending_name(r->store, k, &nlen);
             bj_io fio;
             sizes[k] = -1;
             if (pn && r->ns->open(r->ns->ctx, pn, nlen, 0, &fio) == BJ_OK) {
+                if (known) (void)sc_trim(&fio, want[k]);
                 sizes[k] = (double)fio.size(fio.ctx);
                 if (fio.close) fio.close(fio.ctx);
             }
         }
         const int ce = sst_confirm(r->store, sizes, np);
         free(sizes);
+        free(want);
         if (ce == BJ_OK) break;
     }
     dbuf_free(&listing);
@@ -2358,6 +2522,7 @@ void replica_close(replica *r) {
     if (r->writer) { wr_close(r->writer); r->writer = NULL; }
     /* And a copy under way: the next boot begins its own. */
     snap_drop(r, 0);
+    origins_forget(r);
     /* The instance outlives this call in some teardowns, and a reader
      * whose ctx has been freed must not be reachable from it. */
     if (r->inst) dbi_set_log(r->inst, NULL);
@@ -2398,6 +2563,7 @@ int replica_adopt(replica *r, const char *victims, size_t victims_len) {
     }
     r->host_owns_log = 0;
     r->log = rn_log(r->node);
+    origins_forget(r);          /* the live files were written over in place */
     r->applied = boundary;
     r->submitted = boundary;
     /* The adopted generation is this member's whole state and the rebased
@@ -3846,6 +4012,33 @@ static int snapshot_take_now(replica *r, pending *p, uint64_t client, dbuf *out)
     return 1;
 }
 
+/* The size the latest manifest has for `role`. */
+static int snapshot_file_size(replica *r, const uint8_t *role, uint32_t role_len, uint64_t *size) {
+    dbuf latest = {0};
+    int has = 0, f = 0;
+    const uint8_t *files; size_t flen;
+    int e = sst_latest(r->store, &latest, &has);
+    if (!e && !has) e = DC_ERR_SNAPSHOT_GONE;
+    if (!e) e = obj_get_field(latest.data, latest.len, (const uint8_t *)"files", 5,
+                              &files, &flen, &f);
+    if (!e && !f) e = SST_ERR_MANIFEST;
+    uint32_t n = 0;
+    cur c = { e ? NULL : files, e ? 0 : flen, 0 };
+    if (!e) e = array_begin(&c, &n);
+    int found = 0;
+    for (uint32_t i = 0; !e && !found && i < n; i++) {
+        const uint8_t *o = c.d + c.pos, *s; uint32_t slen;
+        const size_t start = c.pos;
+        e = skip_value(&c);
+        if (!e) e = rec_text(o, c.pos - start, "role", &s, &slen);
+        if (e || span_cmp(s, slen, role, role_len) != 0) continue;
+        e = rec_u64(o, c.pos - start, "size", size);
+        found = 1;
+    }
+    dbuf_free(&latest);
+    return e ? e : found ? BJ_OK : DC_ERR_SNAPSHOT_GONE;
+}
+
 /* {gen, role, offset?} -> {ok:true, data, eof, size}: one bounded chunk
  * of one committed generation file, read straight off the store's
  * immutable copy. `gen` must be the committed generation -- naming it
@@ -3907,7 +4100,19 @@ static int snapshot_read_file(replica *r, const uint8_t *req, size_t len, dbuf *
      * beneath the caller between its chunks. Same remedy either way. */
     if (e) return refuse(r, DC_ERR_SNAPSHOT_GONE, out);
 
+    /* As much as the manifest records: the next snapshot may be adding to
+     * this very file (snapcopy.h). */
     uint64_t total = io.size(io.ctx);
+    if (!manifest) {
+        uint64_t recorded = 0;
+        e = snapshot_file_size(r, role, role_len, &recorded);
+        if (!e && recorded > total) e = BJ_ERR_EOF;
+        if (e) {
+            if (io.close) io.close(io.ctx);
+            return e == DC_ERR_SNAPSHOT_GONE ? refuse(r, e, out) : e;
+        }
+        total = recorded;
+    }
     if (offset > total) {
         if (io.close) io.close(io.ctx);
         return refuse(r, DC_ERR_REQ_MALFORMED, out);

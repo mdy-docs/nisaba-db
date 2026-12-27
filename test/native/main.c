@@ -46,6 +46,8 @@
     (o)[6], (o)[7], (o)[8], (o)[9], (o)[10], (o)[11] }, 13 })
 #define NO_ID ((dc_id){ 0, 0 })
 
+#include "instns.h"
+#include "snapcopy.h"
 #include "root.h"
 #include "snapstore.h"
 #include "bjfile.h"    /* bjfile_crc32: what a snapshot manifest records per file */
@@ -13430,6 +13432,103 @@ TEST(a_new_leader_finishes_an_inherited_change_before_starting_another) {
 }
 
 
+/* ---- a snapshot's files, shared with the last one's --------------------- */
+
+static int file_put(bj_ns *ns, const char *name, uint32_t flags, uint64_t at, const char *text) {
+    bj_io io;
+    int e = ns->open(ns->ctx, name, (uint32_t)strlen(name), BJ_NS_CREATE | flags, &io);
+    if (e) return e;
+    e = io.write(io.ctx, at, (const uint8_t *)text, (uint32_t)strlen(text));
+    if (!e) e = io.sync(io.ctx);
+    io.close(io.ctx);
+    return e;
+}
+static int file_is(bj_ns *ns, const char *name, const char *text) {
+    bj_io io;
+    char got[64] = {0};
+    if (ns->open(ns->ctx, name, (uint32_t)strlen(name), 0, &io)) return 0;
+    int64_t n = io.read(io.ctx, 0, (uint8_t *)got, sizeof got);
+    io.close(io.ctx);
+    return n == (int64_t)strlen(text) && memcmp(got, text, (size_t)n) == 0;
+}
+/* Copy `size` bytes of "live" to `to`, given `base` as the last copy. */
+static int copy_live(bj_ns *ns, uint64_t size, const char *to, const char *base,
+                     uint64_t base_size, uint32_t base_crc, snapcopy **out) {
+    bj_io src;
+    int e = ns->open(ns->ctx, "live", 4, 0, &src), rc = BJ_OK;
+    if (e) return e;
+    snapcopy *c = *out = sc_new(ns, instns_link);
+    if (!c) return BJ_ERR_OOM;
+    sc_base b = { base, (uint32_t)strlen(base), base_size, base_crc, 0 };
+    e = sc_add(c, &src, size, to, (uint32_t)strlen(to), &b);
+    if (!e) e = sc_start(c);
+    while (!e && !sc_done(c, &rc)) sc_step(c, 4096);
+    return e ? e : rc;
+}
+
+TEST(a_name_opened_to_be_emptied_leaves_the_files_other_name_alone) {
+    char dir[64];
+    CHECK_FATAL(scratch_dir("instns", dir, sizeof dir) == 0);
+    int fd = open(dir, O_RDONLY);
+    bj_ns ns;
+    CHECK_FATAL(fd >= 0 && instns_open(fd, &ns) == BJ_OK);
+    CHECK_OK(file_put(&ns, "a", 0, 0, "kept"));
+    CHECK_OK(instns_link(&ns, "a", 1, "b", 1));
+    CHECK(instns_link(&ns, "a", 1, "b", 1) != BJ_OK);       /* never over another */
+    CHECK_OK(file_put(&ns, "b", BJ_NS_TRUNC, 0, "x"));
+    CHECK(file_is(&ns, "a", "kept"));
+    CHECK(file_is(&ns, "b", "x"));
+
+    /* And a name that came back is not the file it was, where that shows. */
+    inst_ident was, now;
+    if (instns_ident(&ns, "a", 1, &was)) {
+        CHECK(instns_ident(&ns, "a", 1, &now) && !memcmp(&was, &now, sizeof was));
+        CHECK_OK(ns.remove(ns.ctx, "a", 1));
+        CHECK_OK(file_put(&ns, "a", 0, 0, "kept"));
+        CHECK(instns_ident(&ns, "a", 1, &now) && memcmp(&was, &now, sizeof was));
+    }
+    instns_free(&ns);
+    close(fd);
+}
+
+TEST(a_snapshot_file_grows_from_the_last_ones_or_starts_afresh) {
+    char dir[64];
+    CHECK_FATAL(scratch_dir("snapcopy", dir, sizeof dir) == 0);
+    int fd = open(dir, O_RDONLY);
+    bj_ns ns;
+    CHECK_FATAL(fd >= 0 && instns_open(fd, &ns) == BJ_OK);
+    const uint32_t crc5 = bjfile_crc32(0, (const uint8_t *)"01234", 5);
+    CHECK_OK(file_put(&ns, "live", 0, 0, "0123456789"));
+    CHECK_OK(file_put(&ns, "g1", 0, 0, "01234"));
+
+    /* Shared, and added to; abandoned, the last one is as it was. */
+    snapcopy *c;
+    CHECK_OK(copy_live(&ns, 8, "g2", "g1", 5, crc5, &c));
+    CHECK(file_is(&ns, "g2", "01234567"));
+    CHECK(sc_crc(c, 0) == bjfile_crc32(0, (const uint8_t *)"01234567", 8));
+    CHECK(sc_written(c) == 3 || sc_written(c) == 8);         /* 8: no links here */
+    sc_abandon(c);
+    sc_free(c);
+    CHECK(file_is(&ns, "g1", "01234"));
+    CHECK(!file_is(&ns, "g2", "01234567"));
+
+    /* What an earlier attempt left on the end is not part of it. */
+    CHECK_OK(file_put(&ns, "g1", 0, 5, "junkjunk"));
+    CHECK_OK(copy_live(&ns, 7, "g3", "g1", 5, crc5, &c));
+    CHECK(file_is(&ns, "g3", "0123456"));
+    sc_free(c);
+
+    /* Not the start of this file, or not what it was: copied whole. */
+    CHECK_OK(file_put(&ns, "g4", 0, 0, "01x34"));
+    CHECK_OK(copy_live(&ns, 7, "g5", "g4", 5, bjfile_crc32(0, (const uint8_t *)"01x34", 5), &c));
+    CHECK(sc_written(c) == 7);
+    sc_free(c);
+    CHECK(file_is(&ns, "g5", "0123456"));
+    CHECK(file_is(&ns, "g4", "01x34"));
+    instns_free(&ns);
+    close(fd);
+}
+
 int main(void) {
     RUN(raft_vote_follows_the_up_to_date_rule);
     RUN(raft_vote_is_at_most_one_per_term);
@@ -13572,5 +13671,7 @@ int main(void) {
     RUN(a_read_view_answers_the_state_it_was_captured_at);
     RUN(a_read_view_refuses_every_write_and_cannot_be_stacked);
     RUN(a_geo_index_is_refused_a_read_view_rather_than_left_out_of_one);
+    RUN(a_name_opened_to_be_emptied_leaves_the_files_other_name_alone);
+    RUN(a_snapshot_file_grows_from_the_last_ones_or_starts_afresh);
     return tap_summary();
 }

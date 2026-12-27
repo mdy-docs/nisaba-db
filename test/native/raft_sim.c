@@ -55,6 +55,13 @@
 #include "raft_node.h"
 #include "snapstore.h"
 
+/* The copier the server runs, in slices and with small ones, so that a crash
+ * finds its way between any two of its writes. */
+#define SC_NO_THREADS 1
+#define SC_CHUNK 64u
+#define SC_WINDOW 48u
+#include "../../server/snapcopy.c"
+
 #define MAX_NODES 9
 #define WAL_NAME  "wal.bj"
 #define LIVE_NAME "live.bj"
@@ -98,13 +105,19 @@ static uint64_t mix(uint64_t h, const void *p, size_t n) {
  */
 typedef struct { int trunc; uint64_t off; dbuf bytes; } dop;
 
-typedef struct sfile {
-    struct sdisk *disk;
-    char     name[64];
+/* The file, and a name it goes by: one file may have two. */
+typedef struct {
     dbuf     seen, kept;
     dop     *ops;
     size_t   nops, cap;
-    int      synced;        /* ever, by anybody                            */
+    int      names;
+    uint64_t serial;        /* never used again, as an inode number is     */
+} snode;
+
+typedef struct sfile {
+    struct sdisk *disk;
+    char     name[64];
+    snode   *node;
     int      durable;       /* the directory entry survives a crash        */
     int      removed;       /* unlinked, and not yet known to be durable   */
 } sfile;
@@ -112,6 +125,7 @@ typedef struct sfile {
 typedef struct sdisk {
     sfile  **files;
     size_t   n, cap;
+    uint64_t serial;
     long     fuse;          /* -1: not lit                                 */
     int      dead;
 } sdisk;
@@ -135,8 +149,8 @@ static void image_apply(dbuf *d, const dop *o, size_t limit) {
     image_write(d, o->off, o->bytes.data, o->bytes.len < limit ? o->bytes.len : limit);
 }
 static void ops_clear(sfile *f) {
-    for (size_t i = 0; i < f->nops; i++) dbuf_free(&f->ops[i].bytes);
-    f->nops = 0;
+    for (size_t i = 0; i < f->node->nops; i++) dbuf_free(&f->node->ops[i].bytes);
+    f->node->nops = 0;
 }
 
 /* Charge one mutating call. 0 if the disk is dead, or just died of it. */
@@ -147,21 +161,21 @@ static int disk_spend(sdisk *d) {
 }
 
 static dop *op_new(sfile *f) {
-    if (f->nops == f->cap) {
-        size_t nc = f->cap ? f->cap * 2 : 8;
-        dop *no = (dop *)realloc(f->ops, nc * sizeof *no);
+    if (f->node->nops == f->node->cap) {
+        size_t nc = f->node->cap ? f->node->cap * 2 : 8;
+        dop *no = (dop *)realloc(f->node->ops, nc * sizeof *no);
         if (!no) die_oom();
-        f->ops = no;
-        f->cap = nc;
+        f->node->ops = no;
+        f->node->cap = nc;
     }
-    dop *o = &f->ops[f->nops++];
+    dop *o = &f->node->ops[f->node->nops++];
     memset(o, 0, sizeof *o);
     return o;
 }
 
-static uint64_t sf_size(void *ctx) { return ((sfile *)ctx)->seen.len; }
+static uint64_t sf_size(void *ctx) { return ((sfile *)ctx)->node->seen.len; }
 static int64_t sf_read(void *ctx, uint64_t off, uint8_t *buf, uint32_t len) {
-    const dbuf *d = &((sfile *)ctx)->seen;
+    const dbuf *d = &((sfile *)ctx)->node->seen;
     if (off >= d->len) return 0;
     uint64_t n = d->len - off;
     if (n > len) n = len;
@@ -177,27 +191,27 @@ static int32_t sf_write(void *ctx, uint64_t off, const uint8_t *buf, uint32_t le
     o->off = off;
     put(&o->bytes, buf, len);
     if (!alive) return BJ_ERR_STATE;
-    image_write(&f->seen, off, buf, len);
+    image_write(&f->node->seen, off, buf, len);
     return BJ_OK;
 }
 static int32_t sf_truncate(void *ctx, uint64_t len) {
     sfile *f = (sfile *)ctx;
     if (!disk_spend(f->disk)) return BJ_ERR_STATE;
-    if (len > f->seen.len) return BJ_ERR_RANGE;
+    if (len > f->node->seen.len) return BJ_ERR_RANGE;
     dop *o = op_new(f);
     o->trunc = 1;
     o->off = len;
-    f->seen.len = (size_t)len;
+    f->node->seen.len = (size_t)len;
     return BJ_OK;
 }
 static int32_t sf_sync(void *ctx) {
     sfile *f = (sfile *)ctx;
     if (!disk_spend(f->disk)) return BJ_ERR_STATE;
-    for (size_t i = 0; i < f->nops; i++) image_apply(&f->kept, &f->ops[i], (size_t)-1);
+    for (size_t i = 0; i < f->node->nops; i++) image_apply(&f->node->kept, &f->node->ops[i], (size_t)-1);
     ops_clear(f);
     /* What the filesystems this runs on do: fsync of a new file carries
      * its directory entry with it. POSIX does not promise that. */
-    f->durable = f->synced = 1;
+    f->durable = 1;
     return BJ_OK;
 }
 static int32_t sf_close(void *ctx) { (void)ctx; return BJ_OK; }
@@ -208,31 +222,45 @@ static sfile *disk_find(sdisk *d, const char *name, size_t len) {
             memcmp(d->files[i]->name, name, len) == 0) return d->files[i];
     return NULL;
 }
+/* A new name, for `node` or for a new file. */
+static sfile *disk_name(sdisk *d, const char *name, size_t len, snode *node) {
+    if (d->n == d->cap) {
+        size_t nc = d->cap ? d->cap * 2 : 16;
+        sfile **nf = (sfile **)realloc(d->files, nc * sizeof *nf);
+        if (!nf) die_oom();
+        d->files = nf;
+        d->cap = nc;
+    }
+    sfile *f = (sfile *)calloc(1, sizeof *f);
+    if (f && !node && (node = (snode *)calloc(1, sizeof *node))) node->serial = ++d->serial;
+    if (!f || !node) die_oom();
+    f->disk = d;
+    f->node = node;
+    node->names++;
+    memcpy(f->name, name, len);
+    d->files[d->n++] = f;
+    return f;
+}
 static int32_t ns_open(void *ctx, const char *name, uint32_t len, uint32_t flags, bj_io *out) {
     sdisk *d = (sdisk *)ctx;
     if (d->dead || len >= sizeof d->files[0]->name) return BJ_ERR_STATE;
     sfile *f = disk_find(d, name, len);
+    /* server/instns.c's rule: a file with another name is replaced. */
+    if (f && (flags & BJ_NS_TRUNC) && f->node->names > 1) {
+        if (!disk_spend(d)) return BJ_ERR_STATE;
+        f->removed = 1;
+        f = NULL;
+        flags |= BJ_NS_CREATE;
+    }
     if (f && (flags & BJ_NS_EXCL)) return BJ_ERR_STATE;
     if (!f) {
         if (!(flags & BJ_NS_CREATE)) return BJ_ERR_STATE;
         if (!disk_spend(d)) return BJ_ERR_STATE;
-        if (d->n == d->cap) {
-            size_t nc = d->cap ? d->cap * 2 : 16;
-            sfile **nf = (sfile **)realloc(d->files, nc * sizeof *nf);
-            if (!nf) die_oom();
-            d->files = nf;
-            d->cap = nc;
-        }
-        f = (sfile *)calloc(1, sizeof *f);
-        if (!f) die_oom();
-        f->disk = d;
-        f->durable = 0;
-        memcpy(f->name, name, len);
-        d->files[d->n++] = f;
+        f = disk_name(d, name, len, NULL);
     }
     bj_io io = { .ctx = f, .size = sf_size, .read = sf_read, .write = sf_write,
                  .truncate = sf_truncate, .sync = sf_sync, .close = sf_close };
-    if ((flags & BJ_NS_TRUNC) && f->seen.len && sf_truncate(f, 0)) return BJ_ERR_STATE;
+    if ((flags & BJ_NS_TRUNC) && f->node->seen.len && sf_truncate(f, 0)) return BJ_ERR_STATE;
     *out = io;
     return BJ_OK;
 }
@@ -244,11 +272,39 @@ static int32_t ns_remove(void *ctx, const char *name, uint32_t len) {
     if (f) f->removed = 1;      /* open handles keep working, as unlink's do */
     return BJ_OK;
 }
+/* A new name is durable once its directory is, whoever synced the file. */
+static int32_t ns_sync(void *ctx) {
+    sdisk *d = (sdisk *)ctx;
+    if (!disk_spend(d)) return BJ_ERR_STATE;
+    for (size_t i = 0; i < d->n; i++) d->files[i]->durable = 1;
+    return BJ_OK;
+}
+static int disk_link(bj_ns *ns, const char *from, uint32_t from_len, const char *to, uint32_t to_len) {
+    sdisk *d = (sdisk *)ns->ctx;
+    sfile *f = disk_find(d, from, from_len);
+    if (!f || disk_find(d, to, to_len) || !disk_spend(d)) return BJ_ERR_STATE;
+    disk_name(d, to, to_len, f->node);
+    return BJ_OK;
+}
+/* Rename over: how the engine's compactions look from here, one file taking
+ * another's place whole or not at all. */
+static int disk_replace(sdisk *d, const char *from, const char *to) {
+    sfile *f = disk_find(d, from, strlen(from)), *old = disk_find(d, to, strlen(to));
+    if (!f || !disk_spend(d)) return BJ_ERR_STATE;
+    if (old) { old->removed = 1; old->durable = 0; }
+    memset(f->name, 0, sizeof f->name);
+    memcpy(f->name, to, strlen(to));
+    f->durable = 1;
+    return BJ_OK;
+}
 static void file_free(sfile *f) {
-    ops_clear(f);
-    free(f->ops);
-    dbuf_free(&f->seen);
-    dbuf_free(&f->kept);
+    if (--f->node->names == 0) {
+        ops_clear(f);
+        free(f->node->ops);
+        dbuf_free(&f->node->seen);
+        dbuf_free(&f->node->kept);
+        free(f->node);
+    }
     free(f);
 }
 static void disk_free(sdisk *d) {
@@ -272,17 +328,20 @@ static void disk_crash(sdisk *d, rng *r, int power) {
         sfile *f = d->files[i];
         int lost = f->removed || (power && !f->durable && rng_hit(r, 0.5));
         if (lost) { file_free(f); continue; }
+        int done = 0;
+        for (size_t k = 0; k < w; k++) done |= d->files[k]->node == f->node;
+        if (done) { f->durable = 1; d->files[w++] = f; continue; }
         if (power) {
-            size_t keep = (size_t)rng_in(r, 0, (int64_t)f->nops);
-            for (size_t k = 0; k < keep; k++) image_apply(&f->kept, &f->ops[k], (size_t)-1);
-            if (keep < f->nops && rng_hit(r, 0.5) && f->ops[keep].bytes.len)
-                image_apply(&f->kept, &f->ops[keep],
-                            (size_t)rng_in(r, 0, (int64_t)f->ops[keep].bytes.len));
-            f->seen.len = 0;
-            put(&f->seen, f->kept.data, f->kept.len);
+            size_t keep = (size_t)rng_in(r, 0, (int64_t)f->node->nops);
+            for (size_t k = 0; k < keep; k++) image_apply(&f->node->kept, &f->node->ops[k], (size_t)-1);
+            if (keep < f->node->nops && rng_hit(r, 0.5) && f->node->ops[keep].bytes.len)
+                image_apply(&f->node->kept, &f->node->ops[keep],
+                            (size_t)rng_in(r, 0, (int64_t)f->node->ops[keep].bytes.len));
+            f->node->seen.len = 0;
+            put(&f->node->seen, f->node->kept.data, f->node->kept.len);
         } else {
-            f->kept.len = 0;
-            put(&f->kept, f->seen.data, f->seen.len);
+            f->node->kept.len = 0;
+            put(&f->node->kept, f->node->seen.data, f->node->seen.len);
         }
         f->durable = 1;
         ops_clear(f);
@@ -334,7 +393,8 @@ typedef struct {
     readq      reads[8];
     /* A snapshot begun and not yet committed: what it is of, and when its
      * copy will have finished. Gone with the process. */
-    struct { uint64_t gen, at, term; int64_t due; dbuf files, config, names; } snap;
+    struct { uint64_t gen, at, term, origin; int64_t due; snapcopy *copy; dbuf config, want; } snap;
+    uint64_t   origin;              /* the live file the last one was of      */
 } node;
 
 typedef enum { EV_MSG, EV_TIMEOUT, EV_PASS, EV_BOOT, EV_CLIENT, EV_ADMIN, EV_CHAOS, EV_HEAL_LINKS } ev_kind;
@@ -367,7 +427,7 @@ typedef struct {               /* what a seed turns on                       */
 } plan;
 
 typedef struct {
-    uint64_t events, elections, crashes, torn, installs, snapshots, restores, configs,
+    uint64_t events, elections, crashes, torn, installs, snapshots, restores, configs, shared,
              promotions, acked, reads, truncations, transfers, messages, commits;
 } tally;
 
@@ -690,17 +750,29 @@ static void prune_logs(node *nd, uint64_t gen) {
 }
 
 static void snap_drop(node *nd) {
-    dbuf_free(&nd->snap.files);
+    sc_free(nd->snap.copy);
     dbuf_free(&nd->snap.config);
-    dbuf_free(&nd->snap.names);
+    dbuf_free(&nd->snap.want);
     memset(&nd->snap, 0, sizeof nd->snap);
     if (nd->n) rn_hold_gen(nd->n, 0);
 }
 
-/* One an install overtook: its files go by name, as the server's do. */
+/* One an install overtook, or that failed. */
 static void snap_abandon(node *nd) {
-    remove_list(nd, &nd->snap.names);
+    sc_abandon(nd->snap.copy);
     snap_drop(nd);
+}
+
+/* The state in a new file, as a compaction leaves it. */
+static int live_compact(node *nd) {
+    static const char tmp[] = "live.tmp";
+    record last = live_last(nd);
+    if (!last.crc) return BJ_OK;
+    dbuf name = {0};
+    put(&name, tmp, sizeof tmp - 1);
+    int e = write_whole(nd, &name, &last, sizeof last);
+    dbuf_free(&name);
+    return e ? e : disk_replace(&nd->disk, tmp, LIVE_NAME);
 }
 
 /* server/replica.c's snap_begin: the files as they stand, and who the
@@ -710,41 +782,54 @@ static int snap_begin(world *w, node *nd) {
     uint64_t at = nd->applied, term = 0, gen = sst_next_gen(nd->store);
     int e = elog_term_at(lg, at, &term);
     if (e) return e;
+    sfile *f = disk_find(&nd->disk, LIVE_NAME, sizeof LIVE_NAME - 1);
+    if (f && (f->node->seen.len > 128 * sizeof(record) || rng_hit(&w->r, 0.3)) &&
+        (e = live_compact(nd))) return e;
 
-    /* A few copies, so a small chunk size makes a real transfer of it. */
-    record rec[8];
-    uint32_t copies = (uint32_t)rng_in(&w->r, 1, 8);
-    record last = live_last(nd);
-    for (uint32_t i = 0; i < copies; i++) rec[i] = last;
     static const char *const LIVE[2] = { LIVE_NAME, AUX_NAME };
-    const uint32_t sizes[2] = { last.crc ? copies * (uint32_t)sizeof last : 0, 0 };
-
-    bj_builder *files = bj_builder_new(), *cfg = bj_builder_new();
-    bj_begin_array(files);
+    bj_builder *cfg = bj_builder_new();
+    snapcopy *copy = nd->snap.copy = sc_new(&nd->ns, disk_link);
+    if (!cfg || !copy) die_oom();
     bj_begin_object(cfg);
     bj_put_key(cfg, (const uint8_t *)"live", 4);
     bj_begin_array(cfg);
-    dbuf name = {0}, fbuf = {0}, cbuf = {0}, names = {0};
+    dbuf name = {0}, held = {0}, latest = {0};
     for (int i = 0; i < 2; i++) {
         char role[3] = { 'f', (char)('0' + i), 0 };
-        name.len = 0;
+        bj_io io;
+        name.len = held.len = 0;
         if (!e) e = sst_data_name(nd->store, gen, role, 2, &name);
-        if (!e) e = write_whole(nd, &name, rec, sizes[i]);
-        put(&names, name.data, name.len);
-        put(&names, "", 1);
-        bj_begin_object(files);
-        put_pair(files, "role", role, 2);
-        put_pair(files, "name", (const char *)name.data, name.len);
-        bj_put_key(files, (const uint8_t *)"size", 4); bj_put_int(files, sizes[i]);
-        bj_put_key(files, (const uint8_t *)"crc", 3);
-        bj_put_int(files, (int64_t)bjfile_crc32(0, (const uint8_t *)rec, sizes[i]));
-        bj_end_object(files);
+        if (!e) e = ns_open(&nd->disk, LIVE[i], (uint32_t)strlen(LIVE[i]), BJ_NS_CREATE, &io);
+        if (e) break;
+        sfile *live = (sfile *)io.ctx;
+        sc_base base;
+        int has = 0;
+        if (i == 0) {
+            nd->snap.origin = live->node->serial;
+            put(&nd->snap.want, live->node->seen.data, live->node->seen.len);
+            e = sst_latest(nd->store, &latest, &has);
+        }
+        if (!e && has) {
+            size_t n;
+            const uint8_t *files = field(latest.data, latest.len, "files", &n);
+            cur c = { files, n, 0 };
+            uint32_t count;
+            if (!files || array_begin(&c, &count)) die_oom();
+            size_t start = c.pos;
+            if (skip_value(&c)) die_oom();
+            e = sst_data_name(nd->store, sst_latest_gen(nd->store), role, 2, &held);
+            base = (sc_base){ (const char *)held.data, (uint32_t)held.len,
+                              number(c.d + start, c.pos - start, "size"),
+                              (uint32_t)number(c.d + start, c.pos - start, "crc"),
+                              nd->origin == live->node->serial };
+        }
+        if (!e) e = sc_add(copy, &io, live->node->seen.len, (const char *)name.data,
+                           (uint32_t)name.len, has ? &base : NULL);
         bj_begin_object(cfg);
         put_pair(cfg, "role", role, 2);
         put_pair(cfg, "name", LIVE[i], strlen(LIVE[i]));
         bj_end_object(cfg);
     }
-    bj_end_array(files);
     bj_end_array(cfg);
     uint64_t ms, vs;
     bj_put_key(cfg, (const uint8_t *)"members", 7);
@@ -752,16 +837,13 @@ static int snap_begin(world *w, node *nd) {
     adopted_set(nd, &ms, &vs, 0, cfg);
     bj_end_array(cfg);
     bj_end_object(cfg);
-    take_built(files, &fbuf);
-    take_built(cfg, &cbuf);
-    dbuf_free(&name);
-    if (e) { dbuf_free(&fbuf); dbuf_free(&cbuf); dbuf_free(&names); return e; }
+    if (e) bj_builder_free(cfg); else take_built(cfg, &nd->snap.config);
+    dbuf_free(&name); dbuf_free(&held); dbuf_free(&latest);
+    if (!e) e = sc_start(copy);
+    if (e) { snap_abandon(nd); return e; }
     nd->snap.gen = gen;
-    nd->snap.names = names;
     nd->snap.at = at;
     nd->snap.term = term;
-    nd->snap.files = fbuf;
-    nd->snap.config = cbuf;
     nd->snap.due = w->now + (rng_hit(&w->r, 0.5) ? 0 : rng_in(&w->r, 1, 400));
     rn_hold_gen(nd->n, gen);
     return BJ_OK;
@@ -771,13 +853,42 @@ static int snap_begin(world *w, node *nd) {
 static int snap_commit(world *w, node *nd) {
     elog *lg = rn_log(nd->n);
     const uint64_t at = nd->snap.at, term = nd->snap.term, gen = nd->snap.gen;
-    dbuf name = {0}, manifest = {0}, sweep = {0};
+    dbuf name = {0}, manifest = {0}, sweep = {0}, fbuf = {0};
+    bj_builder *files = bj_builder_new();
+    bj_begin_array(files);
+    for (uint32_t i = 0; i < sc_count(nd->snap.copy); i++) {
+        char role[3] = { 'f', (char)('0' + i), 0 };
+        uint32_t len;
+        const char *nm = sc_name(nd->snap.copy, i, &len);
+        sfile *f = disk_find(&nd->disk, nm, len);
+        if (i == 0 && (!f || f->node->seen.len != nd->snap.want.len ||
+                       (f->node->seen.len &&
+                        memcmp(f->node->seen.data, nd->snap.want.data, f->node->seen.len)) ||
+                       sc_crc(nd->snap.copy, 0) !=
+                           bjfile_crc32(0, nd->snap.want.data, (uint32_t)nd->snap.want.len)))
+            broken(w, "member %d's snapshot at %" PRIu64 " is not a copy of its state then",
+                   nd->id, at);
+        bj_begin_object(files);
+        put_pair(files, "role", role, 2);
+        put_pair(files, "name", nm, len);
+        bj_put_key(files, (const uint8_t *)"size", 4);
+        bj_put_int(files, (int64_t)sc_size(nd->snap.copy, i));
+        bj_put_key(files, (const uint8_t *)"crc", 3);
+        bj_put_int(files, (int64_t)sc_crc(nd->snap.copy, i));
+        bj_end_object(files);
+        w->t.shared += nd->snap.copy->f[i].shared;
+    }
+    bj_end_array(files);
+    take_built(files, &fbuf);
     int e = sst_manifest_encode(at, term, nd->snap.config.data, (uint32_t)nd->snap.config.len,
-                                nd->snap.files.data, (uint32_t)nd->snap.files.len, &manifest);
-    snap_drop(nd);
+                                fbuf.data, (uint32_t)fbuf.len, &manifest);
+    dbuf_free(&fbuf);
     if (!e) e = sst_manifest_name(nd->store, gen, &name);
     if (!e) e = write_whole(nd, &name, manifest.data, (uint32_t)manifest.len);
+    if (!e) e = ns_sync(&nd->disk);
     if (!e) e = sst_adopt_committed(nd->store, gen, manifest.data, (uint32_t)manifest.len, &sweep);
+    if (e) snap_abandon(nd);
+    else { nd->origin = nd->snap.origin; snap_drop(nd); }
 
     name.len = 0;
     bj_io io;
@@ -815,6 +926,7 @@ static int host_adopt(world *w, node *nd) {
     if (e) return e;
     if (old) { elog_free(old); nd->lent = NULL; }
     nd->applied = nd->facts = at;
+    nd->origin = 0;
     nd->hash = live_last(nd).hash;
     nd->nowes = 0;
     w->t.installs++;
@@ -1028,7 +1140,7 @@ static void crash(world *w, node *nd, int power) {
 }
 
 /* store_scan_adopt */
-static void boot_store(node *nd) {
+static void boot_store(world *w, node *nd) {
     dbuf names = {0};
     disk_list(&nd->disk, &names);
     if (sst_scan(nd->store, names.data ? names.data : (const uint8_t *)"", (uint32_t)names.len)) die_oom();
@@ -1037,16 +1149,37 @@ static void boot_store(node *nd) {
         uint32_t len = 0;
         const char *m = sst_candidate_manifest(nd->store, i, &len);
         sfile *f = m ? disk_find(&nd->disk, m, len) : NULL;
-        if (!f || !f->seen.len ||
-            sst_try_manifest(nd->store, i, f->seen.data, (uint32_t)f->seen.len)) continue;
+        if (!f || !f->node->seen.len ||
+            sst_try_manifest(nd->store, i, f->node->seen.data, (uint32_t)f->node->seen.len)) continue;
         double sizes[4];
+        uint64_t want[4];
+        const int known = sc_manifest_sizes(f->node->seen.data, (uint32_t)f->node->seen.len, want, 4) > 0;
         uint32_t n = sst_pending_count(nd->store);
         for (uint32_t k = 0; k < n && k < 4; k++) {
             const char *pn = sst_pending_name(nd->store, k, &len);
             sfile *pf = pn ? disk_find(&nd->disk, pn, len) : NULL;
-            sizes[k] = pf ? (double)pf->seen.len : -1;
+            bj_io io;
+            if (pf && known && !ns_open(&nd->disk, pn, len, 0, &io)) (void)sc_trim(&io, want[k]);
+            sizes[k] = pf ? (double)pf->node->seen.len : -1;
         }
-        if (!sst_confirm(nd->store, sizes, n)) return;
+        if (sst_confirm(nd->store, sizes, n)) continue;
+        /* What it holds is what it was committed with, whatever was being
+         * added to the same files when the lights went out. */
+        dbuf name = {0};
+        size_t fn;
+        const uint8_t *files = field(f->node->seen.data, f->node->seen.len, "files", &fn);
+        cur c = { files, fn, 0 };
+        uint32_t count = 0;
+        if (!files || array_begin(&c, &count) || !count || skip_value(&c)) die_oom();
+        sst_data_name(nd->store, sst_latest_gen(nd->store), "f0", 2, &name);
+        sfile *got = disk_find(&nd->disk, (const char *)name.data, name.len);
+        cur again = { files, fn, 0 };
+        (void)array_begin(&again, &count);
+        if (got && bjfile_crc32(0, got->node->seen.data, (uint32_t)got->node->seen.len) !=
+                       (uint32_t)number(files + again.pos, c.pos - again.pos, "crc"))
+            broken(w, "member %d's committed snapshot no longer matches its checksum", nd->id);
+        dbuf_free(&name);
+        return;
     }
 }
 
@@ -1075,7 +1208,7 @@ static int copy_named(node *nd, const char *from, size_t flen, const char *to, s
     if (!f) return BJ_ERR_STATE;
     dbuf name = {0};
     put(&name, to, tlen);
-    int e = write_whole(nd, &name, f->seen.data, (uint32_t)f->seen.len);
+    int e = write_whole(nd, &name, f->node->seen.data, (uint32_t)f->node->seen.len);
     dbuf_free(&name);
     return e;
 }
@@ -1119,10 +1252,11 @@ static int boot_restore(world *w, node *nd) {
 /* replica_open. */
 static void boot(world *w, node *nd) {
     if (nd->up || nd->gone || !nd->exists) return;
-    nd->ns = (bj_ns){ &nd->disk, ns_open, ns_close, ns_remove, NULL };
+    nd->ns = (bj_ns){ &nd->disk, ns_open, ns_close, ns_remove, ns_sync };
+    nd->origin = 0;
     nd->store = sst_new("snap", 4);
     if (!nd->store) die_oom();
-    boot_store(nd);
+    boot_store(w, nd);
     int e = boot_log(nd);
     if (!e) e = boot_restore(w, nd);
     if (!e) {
@@ -1142,7 +1276,7 @@ static void boot(world *w, node *nd) {
          * an entry, when its operator joins it again. */
         sfile *f = disk_find(&nd->disk, JOINED_NAME, sizeof JOINED_NAME - 1);
         if (nd->id > w->p.founders && elog_last_index(nd->lent)) {
-            e = f ? rn_set_members(nd->n, f->seen.data, (uint32_t)f->seen.len) : BJ_ERR_STATE;
+            e = f ? rn_set_members(nd->n, f->node->seen.data, (uint32_t)f->node->seen.len) : BJ_ERR_STATE;
         } else {
             dbuf name = {0};
             put(&name, JOINED_NAME, sizeof JOINED_NAME - 1);
@@ -1247,7 +1381,15 @@ static void host_pass(world *w, node *nd) {
     const int overtaken = rn_adopt_pending(nd->n) || rn_installing(nd->n);
     if (nd->snap.gen && (overtaken || sst_latest_gen(nd->store) >= nd->snap.gen ||
                          elog_base_index(rn_log(nd->n)) >= nd->snap.at)) snap_abandon(nd);
-    if (nd->snap.gen ? w->now >= nd->snap.due
+    int copied = 0, copy_e = BJ_OK;
+    if (nd->snap.gen) {
+        /* A stretch of it at a time, and what is left when it is due. */
+        sc_step(nd->snap.copy, w->now >= nd->snap.due ? UINT64_MAX : (uint64_t)rng_in(&w->r, 1, 400));
+        copied = sc_done(nd->snap.copy, &copy_e);
+        if (copied && copy_e) snap_abandon(nd);
+        if (fell_over(w, nd)) return;
+    }
+    if (nd->snap.gen ? copied && w->now >= nd->snap.due
                      : !overtaken && w->p.snap_every &&
                        nd->applied - elog_base_index(rn_log(nd->n)) >= w->p.snap_every) {
         e = nd->snap.gen ? snap_commit(w, nd) : snap_begin(w, nd);
@@ -1698,8 +1840,8 @@ int main(int argc, char **argv) {
     printf("  %" PRIu64 " commits, %" PRIu64 " writes acknowledged, %" PRIu64 " reads proved, %" PRIu64
            " logs truncated\n", sum.commits, sum.acked, sum.reads, sum.truncations);
     printf("  %" PRIu64 " snapshots, %" PRIu64 " installs adopted, %" PRIu64 " restored at boot, %"
-           PRIu64 " membership changes, %" PRIu64 " promotions, %" PRIu64 " transfers\n",
-           sum.snapshots, sum.installs, sum.restores, sum.configs, sum.promotions, sum.transfers);
+           PRIu64 " files shared, %" PRIu64 " membership changes, %" PRIu64 " promotions, %" PRIu64 " transfers\n",
+           sum.snapshots, sum.installs, sum.restores, sum.shared, sum.configs, sum.promotions, sum.transfers);
     if (failed) {
         printf("FAILED %" PRIu64 " of %" PRIu64 "; replay one with"
                " ./build/build-native.sh --sim-seed <seed>\n", failed, count);
@@ -1708,7 +1850,7 @@ int main(int argc, char **argv) {
     /* A simulator that stopped provoking something passes for the wrong
      * reason. */
     if (count >= 200 && (!sum.torn || !sum.reads || !sum.truncations || !sum.installs ||
-                         !sum.restores || !sum.promotions || !sum.transfers)) {
+                         !sum.restores || !sum.shared || !sum.promotions || !sum.transfers)) {
         printf("FAILED: these seeds never exercised something listed above as 0\n");
         return 1;
     }

@@ -1588,6 +1588,7 @@ TEST(an_aggregate_against_a_read_view_answers_the_state_it_was_captured_at) {
         free(out);
         bj_builder_free(b);
     }
+    bpt_free(idx);
     fx_close(&fx);
 }
 

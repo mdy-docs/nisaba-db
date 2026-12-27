@@ -180,7 +180,13 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      # The WASM module too: not under test here, but db.server.test.js
+      # seeds its databases and speaks the peer wire with it.
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: 5.0.7
       - run: npm ci
+      - run: ./build/build-wasm.sh
       - name: Build the server with ASan + UBSan
         run: ./build/build-server.sh --native --san
       # Only the suites that drive the binary. The rest of `npm test` is

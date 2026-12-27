@@ -173,8 +173,7 @@ typedef struct {
  * to correlate against -- can perfectly well use the same id at the same
  * time, and a table keyed by theirs would answer one of them on the
  * other's socket. `theirs` is what goes back on the wire, because that
- * is what the sender is matching on. (src/raft.js mints its own the same
- * way, for the same reason.)
+ * is what the sender is matching on.
  */
 typedef struct {
     int      used;
@@ -418,8 +417,7 @@ static void conv_close(conversation *c) { memset(c, 0, sizeof *c); }
  *
  * raft_node.h takes `random01` as an argument rather than drawing one --
  * a node that reads its own random source is one the simulator cannot
- * replay, and test/raft-harness.js's determinism is the biggest asset
- * the port has. So the draw is the host's, and it has to be a real draw:
+ * replay, and test/native/raft_sim.c depends on it. So the draw is the host's, and it has to be a real draw:
  * three members that all pass 0.5 arm the same deadline, campaign in the
  * same millisecond, split the vote, and do it again. A group of one
  * never noticed, which is exactly why this arrived with the peers.
@@ -1871,8 +1869,7 @@ static void startup_sweep(replica *r) {
 /* ---- the clock ---------------------------------------------------------- */
 
 /*
- * A tick every heartbeat is enough and is what the JavaScript host does
- * (RaftGroupHost's tickMs). Asking the node for its exact next deadline
+ * A tick every heartbeat is enough. Asking the node for its exact next deadline
  * would be a second copy of the timer arithmetic; a slice is the
  * transport's own business and cannot be wrong, only coarse.
  *

@@ -12,7 +12,7 @@
  * That is what lets raft_node.h's outbox stay a queue of (peer, corr,
  * bytes) rather than growing a network.
  *
- * THE WIRE IS src/raft-transport-tcp.js's, EXACTLY
+ * THE WIRE
  *
  * A 4-byte little-endian length, then a binjson object:
  *
@@ -20,15 +20,12 @@
  *     { t: "res", id, ok: true,  value }     its answer
  *     { t: "res", id, ok: false, error }     ...or why there isn't one
  *
- * `id` is the sender's correlation id, echoed back untouched. It is
- * copied verbatim from that file because a native member and a Node
- * member should be able to sit in ONE cluster, and a second wire format
- * would make that a translation problem forever. binjson rather than
- * JSON for the reason written down there: Raft envelopes carry entry
+ * `id` is the sender's correlation id, echoed back untouched. binjson
+ * rather than JSON because Raft envelopes carry entry
  * payloads and snapshot chunks as raw bytes, and binjson round-trips
  * those without base64.
  *
- * TWO SOCKETS PER PAIR, also that file's shape. Each side dials ONE
+ * TWO SOCKETS PER PAIR. Each side dials ONE
  * outbound socket per peer for its own requests, lazily, and redials
  * after a drop; inbound sockets only ever serve requests TO this node. A
  * reply therefore goes back on the socket its request arrived on, which
@@ -198,8 +195,8 @@ int peers_reject(peers *p, uint64_t from, uint64_t corr, const char *error);
 
 /* ---- one call, to an address ---------------------------------------------
  *
- * Dial, send, await one answer, hang up -- src/raft-transport-tcp.js's
- * callAddress, and the same wire as everything above.
+ * Dial, send, await one answer, hang up, over the same
+ * wire as everything above.
  *
  * This is how a process reaches a cluster it is not a member of: a
  * joiner has SEEDS, which are addresses, and ids only arrive later in

@@ -8968,9 +8968,8 @@ TEST(install_snapshot_is_a_grammar_both_hosts_can_read) {
     /*
      * The fifth message kind. Its HANDLER is not in this layer -- it
      * writes files, so it belongs to whoever owns a namespace -- but its
-     * ENVELOPE was written twice, once in src/raft.js's _sendSnapshot and
-     * once in its _onInstallSnapshot, and a leader in C talking to a
-     * follower in JavaScript needs exactly one definition of it.
+     * ENVELOPE was written twice, once by the sender and once by
+     * the receiver, and it needs exactly one definition.
      *
      * So: build every shape a transfer produces and read each one back.
      * The distinctions being pinned are the ones a transfer actually
@@ -9095,8 +9094,7 @@ TEST(install_snapshot_is_a_grammar_both_hosts_can_read) {
     }
 
     /*
-     * ---- and the shape src/raft.js ACTUALLY sends, built here by hand
-     * exactly as _sendSnapshot builds it. This is the cross-check that
+     * ---- and the shape on the wire, built here by hand. This is the cross-check that
      * matters: the round trips above would all pass with a field
      * misspelled on both sides, and the first symptom would be a
      * follower silently ignoring every chunk of a real transfer.
@@ -10796,8 +10794,7 @@ TEST(a_single_voter_group_commits_the_moment_it_elects_itself) {
      * Regression. The three-node test above passed while this was
      * broken: a lone voter reaches quorum without sending anything, so
      * nothing ever arrives to trigger the commit check, and it elected
-     * itself and then committed nothing forever. src/raft.js ends
-     * _becomeLeader with the same call for the same reason.
+     * itself and then committed nothing forever.
      */
     memfs *fs = memfs_new();
     CHECK_FATAL(fs != NULL);
@@ -10897,64 +10894,6 @@ fail:
     dbuf_free(&name);
     sst_free(store);
     return NULL;
-}
-
-/*
- * A namespace whose remove() is DEFERRED, the way the browser adapter's
- * is: bjns_bridge.c queues the name and the host drains the queue after
- * the synchronous C call returns, because OPFS removeEntry() is
- * asynchronous.
- *
- * It exists because the rule bjns.h states -- "what is NOT safe is
- * ordering a create against a remove" -- is invisible under POSIX, where
- * unlink happens immediately and remove-then-create works by accident. A
- * caller that got this wrong would pass every native test and delete a
- * restored file in a browser.
- */
-typedef struct {
-    bj_ns    inner;
-    dbuf     queued;      /* NUL-separated names awaiting removal */
-} deferred_ns;
-
-static int32_t dns_open(void *ctx, const char *name, uint32_t name_len,
-                        uint32_t flags, bj_io *out) {
-    deferred_ns *d = (deferred_ns *)ctx;
-    return d->inner.open(d->inner.ctx, name, name_len, flags, out);
-}
-static int32_t dns_close(void *ctx, bj_io *io) {
-    deferred_ns *d = (deferred_ns *)ctx;
-    return d->inner.close(d->inner.ctx, io);
-}
-static int32_t dns_remove(void *ctx, const char *name, uint32_t name_len) {
-    deferred_ns *d = (deferred_ns *)ctx;
-    dbuf_put(&d->queued, (const uint8_t *)name, name_len);
-    dbuf_put(&d->queued, (const uint8_t *)"", 1);
-    return BJ_OK;                       /* accepted, not performed */
-}
-static int32_t dns_sync(void *ctx) {
-    deferred_ns *d = (deferred_ns *)ctx;
-    return d->inner.sync ? d->inner.sync(d->inner.ctx) : BJ_OK;
-}
-
-/* What the host does once the synchronous call has returned. */
-static void deferred_drain(deferred_ns *d) {
-    for (size_t at = 0; at < d->queued.len; ) {
-        size_t end = at;
-        while (end < d->queued.len && d->queued.data[end] != '\0') end++;
-        if (end > at)
-            d->inner.remove(d->inner.ctx, (const char *)d->queued.data + at,
-                            (uint32_t)(end - at));
-        at = end + 1;
-    }
-    d->queued.len = 0;
-}
-
-static void deferred_wrap(deferred_ns *d, bj_ns *out) {
-    out->ctx = d;
-    out->open = dns_open;
-    out->close = dns_close;
-    out->remove = dns_remove;
-    out->sync = dns_sync;
 }
 
 /* The settlement this node reported for `index`, or -1 if it did not. */
@@ -11064,22 +11003,12 @@ TEST(an_entry_overwritten_at_your_index_is_not_your_entry) {
     memfs_free(fs);
 }
 
-TEST(adopting_an_install_puts_its_files_where_the_database_looks) {
+TEST(adopting_an_install_moves_the_log_and_leaves_the_files) {
     /*
-     * docs/steps/install-snapshot-in-c.md stage 4. A committed
-     * generation is a snapshot ON DISK; adopting it is putting its files
-     * onto the names the database actually opens, and rebasing the log
-     * onto the boundary it covers.
-     *
-     * This was _adoptInstalledSnapshot plus restoreFromStore plus the
-     * rebaseLog callback -- and rebaseLog existed for exactly one
-     * reason, which the brief names: "the node needs a FILE and has no
-     * way to ask for one". It has a namespace now.
-     *
-     * The window this runs in is the whole design: between the host's
-     * close and its reopen, in ONE synchronous call, because between the
-     * first restored file and the last the database is neither the old
-     * one nor the new one.
+     * A committed generation is a snapshot ON DISK. Adopting it rebases the
+     * log onto the boundary it covers and takes the member set that rode it.
+     * Putting its files onto the names the database opens is the host's half,
+     * and it comes after (server/replica.c's replica_adopt_finish).
      */
     char dir[64];
     CHECK_FATAL(scratch_dir("nisaba-adopt", dir, sizeof dir) == 0);
@@ -11168,65 +11097,26 @@ TEST(adopting_an_install_puts_its_files_where_the_database_looks) {
     CHECK_I64(rn_adopt_pending(n), 1);
     CHECK_I64((int64_t)rn_adopt_boundary(n), 40);
 
-    /* ---- the plan names what the adoption will touch, so a browser
-     * host can open exactly these before the synchronous call. Under
-     * POSIX nothing needs pre-opening -- but asking is the discipline. */
+    /* ---- and the adoption itself. */
     {
-        dbuf names = {0};
-        CHECK_OK(rn_adopt_plan(n, &names));
-        CHECK(dirlist_has(&names, "coll-users.bj"));      /* the destination */
-        CHECK(dirlist_has(&names, "snap-1-users.bj"));    /* the source */
-        dbuf_free(&names);
-    }
-
-    /* ---- and the adoption itself: one call, where the host's close and
-     * reopen would be either side of it.
-     *
-     * Run through a namespace whose remove() is DEFERRED, like the
-     * browser adapter's. `coll-users.bj` is named as a victim AND
-     * restored as a live name -- the ordering bjns.h forbids ("never
-     * order a create against a remove"). Under POSIX a mistake here is
-     * invisible, because unlink is immediate and remove-then-create
-     * works by accident; with the removal deferred it lands AFTER the
-     * create and takes the restored file with it. */
-    deferred_ns dns;
-    memset(&dns, 0, sizeof dns);
-    dns.inner = ns;
-    bj_ns slow;
-    deferred_wrap(&dns, &slow);
-    rn_set_ns(n, &slow);
-    {
-        /* Every live database file, which is the host's knowledge to
-         * have -- a Raft node has no idea what a collection is. */
-        static const char VICTIMS[] = "coll-users.bj\0coll-users.journal.bj\0";
         elog *old = NULL;
-        CHECK_OK(rn_adopt(n, VICTIMS, sizeof VICTIMS - 1, &old));
+        CHECK_OK(rn_adopt_log(n, &old));
         CHECK(old == log);        /* the log we lent it, back to free */
         elog_free(old);
         if (lio.close) lio.close(lio.ctx);
     }
-    deferred_drain(&dns);
-    dbuf_free(&dns.queued);
     CHECK_I64(rn_adopt_pending(n), 0);
 
-    /* The live file holds what the leader sent. */
+    /* The databases' files are the host's to move, in its own time: until
+     * it does they are what they were. */
     {
         CHECK_OK(ns.open(ns.ctx, "coll-users.bj", 13, 0, &io));
         char got[128];
         memset(got, 0, sizeof got);
-        CHECK_I64(io.read(io.ctx, 0, (uint8_t *)got, (uint32_t)sizeof NEW),
-                  (int64_t)sizeof NEW);
-        CHECK(memcmp(got, NEW, sizeof NEW) == 0);
+        CHECK_I64(io.read(io.ctx, 0, (uint8_t *)got, (uint32_t)sizeof OLD),
+                  (int64_t)sizeof OLD);
+        CHECK(memcmp(got, OLD, sizeof OLD) == 0);
         if (io.close) io.close(io.ctx);
-    }
-
-    /* And the stale journal is GONE. It named no role, so nothing
-     * restored over it; left behind, recovery would replay it and rewind
-     * the file that was just written. */
-    {
-        int rc = ns.open(ns.ctx, "coll-users.journal.bj", 21, 0, &io);
-        if (rc == BJ_OK && io.close) io.close(io.ctx);
-        CHECK(rc != BJ_OK);   /* it named no role, so nothing restored over it */
     }
 
     /* The log was rebased onto the boundary, and carried the hard state
@@ -11250,14 +11140,6 @@ TEST(an_install_crosses_two_c_nodes_and_nothing_else) {
      * brief's own "done when", short of the adoption that stage four
      * adds: a leader streams, a follower stages, verifies and commits,
      * with no JavaScript in the process and two real directories.
-     *
-     * The follower's half used to be src/raft.js's _onInstallSnapshot
-     * plus the adapter in src/db-replicated.js: begin a generation,
-     * create a file per role, write chunks, check the staged bytes,
-     * write the manifest. Five motions and one RULE -- and the rule
-     * (sst_check_files) was already C's, with the JS store's verify(),
-     * the replicated install path and the Raft harness each holding a
-     * copy of the motions.
      *
      * What is NOT here is adoption: the follower ends with a valid
      * generation on disk and says so (RN_EFFECT_INSTALLED), because
@@ -11368,13 +11250,6 @@ TEST(an_install_crosses_two_c_nodes_and_nothing_else) {
         if (kind != RAFT_MSG_INSTALL_SNAPSHOT) { rn_out_clear(leader); continue; }
         chunks++;
 
-        /* C plans, the host opens, C executes. Under POSIX the open is
-         * on demand so this loop only has to ASK -- but asking is the
-         * discipline, and a browser host would open exactly these. */
-        dbuf names = {0};
-        CHECK_OK(rn_install_plan(follower, bytes, len, &names));
-        CHECK(names.len > 0);
-
         /* Copy the message: it lives in the leader's outbox, which the
          * follower's own queueing is about to disturb. */
         dbuf held = {0};
@@ -11382,7 +11257,6 @@ TEST(an_install_crosses_two_c_nodes_and_nothing_else) {
         rn_out_clear(leader);
         CHECK_OK(rn_handle(follower, 77, held.data, (uint32_t)held.len, 0.0));
         dbuf_free(&held);
-        dbuf_free(&names);
 
         for (uint32_t i = 0; i < rn_effect_count(follower); i++) {
             if (rn_effect_kind_at(follower, i) != RN_EFFECT_INSTALLED) continue;
@@ -11679,7 +11553,7 @@ TEST(a_leader_streams_its_own_snapshot_with_no_host_to_read_the_files) {
      * up by AppendEntries at any rewind. WHICH peer and WHEN were
      * already decided in C; SENDING was not, for one reason -- it means
      * reading files -- so the node raised RN_EFFECT_NEEDS_SNAPSHOT and
-     * src/raft.js's _sendSnapshot did the transfer, awaiting each chunk
+     * the host did the transfer, awaiting each chunk
      * inside a loop that had to re-check the role, the term and the
      * running flag by hand on every iteration.
      *
@@ -12911,7 +12785,7 @@ static void net_host(net *w, int i) {
     raft_node *n = w->m[i].node;
     if (rn_adopt_pending(n)) {
         elog *old = NULL;
-        CHECK_OK(rn_adopt(n, NULL, 0, &old));
+        CHECK_OK(rn_adopt_log(n, &old));
         net_returned(w, i, old);
         w->m[i].applied = elog_base_index(rn_log(n));
     }
@@ -13221,12 +13095,10 @@ TEST(a_late_install_cannot_take_back_what_a_member_acknowledged) {
     CHECK_I64(rn_commit_index(w.m[1].node), 20);   /* on 2's word: 3 is cut off */
     CHECK_I64(elog_last_index(net_log(&w, 3)), 10);
 
-    /* The late copy. Nothing to open for it, nothing adopted by it. */
-    dbuf names = {0};
-    CHECK_OK(rn_install_plan(w.m[2].node, w.held.data, (uint32_t)w.held.len, &names));
-    CHECK_I64(names.len, 0);
-    dbuf_free(&names);
+    /* The late copy. Nothing staged for it, nothing adopted by it. */
     CHECK_OK(rn_handle(w.m[2].node, 999999, w.held.data, (uint32_t)w.held.len, 0.5));
+    CHECK_I64(rn_installing(w.m[2].node), 0);
+    CHECK_I64(rn_adopt_pending(w.m[2].node), 0);
     rn_out_clear(w.m[2].node);
     net_host(&w, 2);
     CHECK_I64(elog_last_index(net_log(&w, 2)), 20);
@@ -13556,7 +13428,7 @@ int main(void) {
     RUN(effects_coalesce_rather_than_pile_up_and_a_loss_is_never_silent);
     RUN(join_leave_and_timeout_now_are_answered_without_a_host);
     RUN(a_leader_streams_its_own_snapshot_with_no_host_to_read_the_files);
-    RUN(adopting_an_install_puts_its_files_where_the_database_looks);
+    RUN(adopting_an_install_moves_the_log_and_leaves_the_files);
     RUN(an_entry_overwritten_at_your_index_is_not_your_entry);
     RUN(an_install_crosses_two_c_nodes_and_nothing_else);
     RUN(a_late_install_cannot_take_back_what_a_member_acknowledged);

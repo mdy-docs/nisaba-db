@@ -1,7 +1,7 @@
 /*
  * raft_core.c — see raft_core.h. Every function here is a transcription
- * of a rule in src/raft.js, which is itself a transcription of the paper;
- * the comments name the section so a reader can check both.
+ * of a rule in the paper; the comments name the section so a reader can
+ * check it.
  */
 #include "raft_core.h"
 #include "bjcursor.h"

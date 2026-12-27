@@ -17,7 +17,7 @@
  * its header, so a reader takes five bytes, learns the length, and waits
  * for the rest. Same rule server/main.c reads by, from the other side; no
  * length prefix of our own and nothing to keep in sync with an encoder.
- * (raft-transport-tcp.js does prefix its frames -- it carries opaque byte
+ * (The peer wire, server/peers.h, does prefix its frames -- it carries opaque byte
  * payloads that are not themselves binjson values, so it has nothing to
  * measure.)
  *

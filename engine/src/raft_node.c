@@ -59,9 +59,7 @@
  * fit -- the arithmetic is the contract. */
 #define RN_MAX_EFF   (RN_MAX_PEERS * 3 + 16 + RN_MAX_AWAIT)
 
-/* Bytes per snapshot chunk -- the same figure src/raft.js defaults its
- * snapshotChunkBytes to, so a transfer is cut the same way whichever
- * host is serving it. */
+/* Bytes per snapshot chunk. */
 #define RN_DEFAULT_CHUNK (64u * 1024u)
 
 typedef struct {
@@ -787,9 +785,7 @@ static int become_leader(raft_node *n) {
     /* A single-voter group has nobody to hear from, so nothing will ever
      * arrive to trigger this: it commits the moment it appends. Without
      * this line such a group elects a leader and then commits nothing,
-     * forever -- which is how the JS found it too (src/raft.js's
-     * _becomeLeader ends with the same call, commented "single-node
-     * clusters"). */
+     * forever. */
     advance_commit(n);
     return BJ_OK;
 }
@@ -1235,71 +1231,11 @@ static void install_abort(raft_node *n) {
     n->recv.manifest.len = 0;
 }
 
-/* The name of generation `gen`'s file for `el`'s role, appended to `out`
- * with its NUL. */
-typedef struct { raft_node *n; uint64_t gen; dbuf *out; } name_ctx;
-
-static int append_name(void *vctx, uint32_t i, const uint8_t *el, size_t el_len) {
-    name_ctx *c = (name_ctx *)vctx;
-    (void)i;
-    uint32_t rlen = 0;
-    const char *r = entry_role(el, el_len, &rlen);
-    if (!r) return RAFT_ERR_MESSAGE;
-    dbuf name = {0};
-    int e = sst_data_name(c->n->store, c->gen, r, rlen, &name);
-    if (!e) e = dbuf_put(c->out, name.data, name.len);
-    if (!e) e = dbuf_put(c->out, (const uint8_t *)"", 1);
-    dbuf_free(&name);
-    return e;
-}
+typedef struct { raft_node *n; uint64_t gen; } staged_ctx;
 
 static uint64_t staging_gen(const raft_node *n) {
     uint64_t gen = sst_next_gen(n->store);
     return gen > n->held_gen ? gen : n->held_gen + 1;
-}
-
-int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out) {
-    if (!n || !msg || !out) return BJ_ERR_STATE;
-    if (!n->ns || !n->store) return BJ_OK;      /* this node will refuse it */
-
-    raft_install in;
-    if (rmsg_install_read(msg, len, &in) != BJ_OK) return BJ_OK;
-    if (install_is_old(n, &in)) return BJ_OK;   /* acknowledged, never staged */
-
-    uint64_t gen;
-    int e = BJ_OK;
-    if (in.manifest) {
-        /* A manifest supersedes whatever was staged, so the generation
-         * is the next one -- computed here and again in the handler,
-         * from the same store, which is why they agree. */
-        gen = staging_gen(n);
-        name_ctx c = { n, gen, out };
-        e = manifest_files(in.manifest, in.manifest_len, append_name, &c);
-        if (e) return e;
-    } else {
-        if (!n->recv.active) return BJ_OK;      /* answered `restart` */
-        gen = n->recv.gen;
-        if (in.role) {
-            name_ctx c = { n, gen, out };
-            dbuf name = {0};
-            e = sst_data_name(n->store, gen, in.role, in.role_len, &name);
-            if (!e) e = dbuf_put(out, name.data, name.len);
-            if (!e) e = dbuf_put(out, (const uint8_t *)"", 1);
-            dbuf_free(&name);
-            (void)c;
-            if (e) return e;
-        }
-    }
-    /* The manifest file is written when the last chunk lands, which may
-     * be this one -- including the first, for a one-chunk install. */
-    if (in.done) {
-        dbuf name = {0};
-        e = sst_manifest_name(n->store, gen, &name);
-        if (!e) e = dbuf_put(out, name.data, name.len);
-        if (!e) e = dbuf_put(out, (const uint8_t *)"", 1);
-        dbuf_free(&name);
-    }
-    return e;
 }
 
 void rn_hold_gen(raft_node *n, uint64_t gen) { if (n) n->held_gen = gen; }
@@ -1311,7 +1247,7 @@ uint64_t rn_install_boundary(const raft_node *n) { return n ? n->recv.index : 0;
  * byte still exists: an absent file and an empty one are different
  * things to sst_check_files. */
 static int create_staged(void *vctx, uint32_t i, const uint8_t *el, size_t el_len) {
-    name_ctx *c = (name_ctx *)vctx;
+    staged_ctx *c = (staged_ctx *)vctx;
     (void)i;
     uint32_t rlen = 0;
     const char *r = entry_role(el, el_len, &rlen);
@@ -1534,7 +1470,7 @@ static int handle_install(raft_node *n, uint64_t corr,
         }
         if (!e) {
             n->recv.gen = staging_gen(n);
-            name_ctx c = { n, n->recv.gen, NULL };
+            staged_ctx c = { n, n->recv.gen };
             e = manifest_files(in.manifest, in.manifest_len, create_staged, &c);
         }
         if (!e) {
@@ -1639,133 +1575,6 @@ int rn_adopt_pending(const raft_node *n) {
 }
 uint64_t rn_adopt_boundary(const raft_node *n) { return n ? n->adopt.index : 0; }
 
-/* Each {role, name} of the adopted generation's `config.live` -- the map
- * from a snapshot's roles back to the file names the database opens. */
-typedef int (*live_visit_fn)(void *ctx, const char *role, uint32_t role_len,
-                             const char *name, uint32_t name_len);
-
-static int live_each(const uint8_t *latest, uint32_t latest_len,
-                     live_visit_fn visit, void *ctx) {
-    uint32_t clen = 0;
-    const uint8_t *config = rec_raw(latest, latest_len, "config", &clen);
-    if (!config) return RAFT_ERR_MESSAGE;
-    uint32_t llen = 0;
-    const uint8_t *live = rec_raw(config, clen, "live", &llen);
-    if (!live) return RAFT_ERR_MESSAGE;
-
-    cur c = { live, llen, 0 };
-    uint32_t count = 0;
-    if (array_begin(&c, &count)) return RAFT_ERR_MESSAGE;
-    for (uint32_t i = 0; i < count; i++) {
-        size_t start = c.pos;
-        if (skip_value(&c)) return RAFT_ERR_MESSAGE;
-        const uint8_t *el = c.d + start;
-        size_t el_len = c.pos - start;
-        uint32_t rlen = 0, nlen = 0;
-        const char *role = entry_role(el, el_len, &rlen);
-        const uint8_t *nv = rec_raw(el, el_len, "name", &nlen);
-        if (!role || !nv || nlen < 5 || nv[0] != BJ_TYPE_STRING) return RAFT_ERR_MESSAGE;
-        uint32_t n_str = rdu32(nv + 1);
-        if ((size_t)n_str + 5 != nlen) return RAFT_ERR_MESSAGE;
-        int e = visit(ctx, role, rlen, (const char *)(nv + 5), n_str);
-        if (e) return e;
-    }
-    return BJ_OK;
-}
-
-typedef struct { raft_node *n; dbuf *out; int e; } plan_ctx;
-
-static int put_name(dbuf *out, const uint8_t *name, size_t len) {
-    int e = dbuf_put(out, name, len);
-    if (!e) e = dbuf_put(out, (const uint8_t *)"", 1);
-    return e;
-}
-
-static int plan_live(void *vctx, const char *role, uint32_t role_len,
-                     const char *name, uint32_t name_len) {
-    plan_ctx *p = (plan_ctx *)vctx;
-    dbuf gen_name = {0};
-    int e = sst_data_name(p->n->store, p->n->adopt.gen, role, role_len, &gen_name);
-    if (!e) e = put_name(p->out, gen_name.data, gen_name.len);
-    dbuf_free(&gen_name);
-    if (!e) e = put_name(p->out, (const uint8_t *)name, name_len);
-    return e;
-}
-
-int rn_adopt_plan(raft_node *n, dbuf *out) {
-    if (!n || !out) return BJ_ERR_STATE;
-    if (!n->adopt.pending || !n->store) return BJ_OK;
-
-    dbuf latest = {0};
-    int has = 0;
-    int e = sst_latest(n->store, &latest, &has);
-    if (!e && has) {
-        plan_ctx ctx = { n, out, 0 };
-        e = live_each(latest.data, (uint32_t)latest.len, plan_live, &ctx);
-    }
-    dbuf_free(&latest);
-    if (e) return e;
-
-    /* The log this adoption will create. Named by the store, like every
-     * other file in a generation. */
-    dbuf log_name = {0};
-    e = sst_log_name(n->store, n->adopt.gen, &log_name);
-    if (!e) e = put_name(out, log_name.data, log_name.len);
-    dbuf_free(&log_name);
-    return e;
-}
-
-/* Copy one generation file onto the live name the manifest maps it to.
- * A chunk at a time, so a large collection is not a large allocation. */
-typedef struct { raft_node *n; uint8_t *buf; uint32_t cap; } copy_ctx;
-
-static int copy_live(void *vctx, const char *role, uint32_t role_len,
-                     const char *name, uint32_t name_len) {
-    copy_ctx *c = (copy_ctx *)vctx;
-    bj_ns *ns = c->n->ns;
-    dbuf gen_name = {0};
-    int e = sst_data_name(c->n->store, c->n->adopt.gen, role, role_len, &gen_name);
-    if (e) { dbuf_free(&gen_name); return e; }
-
-    bj_io src, dst;
-    e = ns->open(ns->ctx, (const char *)gen_name.data, (uint32_t)gen_name.len, 0, &src);
-    dbuf_free(&gen_name);
-    if (e) return e;
-    /* TRUNC, never remove-then-create: a deferred remove could land
-     * after the create and take the restored file with it (bjns.h). */
-    e = ns->open(ns->ctx, name, name_len, BJ_NS_CREATE | BJ_NS_TRUNC, &dst);
-    if (e) { if (src.close) src.close(src.ctx); return e; }
-
-    uint64_t total = src.size(src.ctx), at = 0;
-    while (!e && at < total) {
-        uint32_t want = (uint32_t)((total - at > c->cap) ? c->cap : (total - at));
-        int64_t got = src.read(src.ctx, at, c->buf, want);
-        if (got <= 0) { e = (int)(got < 0 ? got : BJ_ERR_EOF); break; }
-        e = dst.write(dst.ctx, at, c->buf, (uint32_t)got);
-        at += (uint64_t)got;
-    }
-    /* Durable before the log is rebased onto it: a restored file still
-     * in a buffer is a snapshot the next crash does not have. */
-    if (!e && dst.sync) e = dst.sync(dst.ctx);
-    if (dst.close) dst.close(dst.ctx);
-    if (src.close) src.close(src.ctx);
-    return e;
-}
-
-/* Is `name` one of the live names the generation restores? */
-typedef struct { const char *name; uint32_t len; int found; } is_live_ctx;
-
-static int is_live(void *vctx, const char *role, uint32_t role_len,
-                   const char *name, uint32_t name_len) {
-    is_live_ctx *c = (is_live_ctx *)vctx;
-    (void)role; (void)role_len;
-    if (name_len == c->len && memcmp(name, c->name, name_len) == 0) {
-        c->found = 1;
-        return 1;
-    }
-    return 0;
-}
-
 /* A log in memory: how a fresh one gets its base, term and vote together,
  * before any of it is on a disk. */
 static uint64_t mem_size(void *ctx) { return ((dbuf *)ctx)->len; }
@@ -1858,46 +1667,6 @@ void rn_swap_log(raft_node *n, elog *fresh, const bj_io *io, elog **old) {
     if (io) n->own_io = *io;
     else    memset(&n->own_io, 0, sizeof n->own_io);
     n->owns_log = 1;
-}
-
-int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old) {
-    if (!n || !old) return BJ_ERR_STATE;
-    *old = NULL;
-    if (!n->adopt.pending) return BJ_ERR_STATE;
-    if (!n->ns || !n->store) return BJ_ERR_STATE;
-
-    dbuf latest = {0};
-    int has = 0;
-    int e = sst_latest(n->store, &latest, &has);
-    if (!e && !has) e = RAFT_ERR_CAPACITY;
-    if (e) { dbuf_free(&latest); return e; }
-
-    /* Stale live files first -- the ones this generation does not
-     * restore. A journal left behind is the sharp one: recovery would
-     * replay it over a restored file and rewind it. */
-    for (size_t at = 0; at < victims_len; ) {
-        size_t end = at;
-        while (end < victims_len && victims[end] != '\0') end++;
-        if (end > at) {
-            is_live_ctx c = { victims + at, (uint32_t)(end - at), 0 };
-            live_each(latest.data, (uint32_t)latest.len, is_live, &c);
-            if (!c.found)
-                n->ns->remove(n->ns->ctx, victims + at, (uint32_t)(end - at));
-        }
-        at = end + 1;
-    }
-
-    /* Then the restore itself. */
-    {
-        static const uint32_t CHUNK = 64u * 1024u;
-        copy_ctx c = { n, (uint8_t *)malloc(CHUNK), CHUNK };
-        if (!c.buf) e = BJ_ERR_OOM;
-        else e = live_each(latest.data, (uint32_t)latest.len, copy_live, &c);
-        free(c.buf);
-    }
-    dbuf_free(&latest);
-    if (e) return e;
-    return rn_adopt_log(n, old);
 }
 
 int rn_adopt_log(raft_node *n, elog **old) {

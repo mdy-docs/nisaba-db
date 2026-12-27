@@ -4,13 +4,9 @@
  *
  * THE PROBLEM THIS SOLVES
  *
- * src/raft.js drives replication with `await transport.call(peer, msg)`.
- * That single line is why the Raft node cannot leave JavaScript: it
- * suspends C-equivalent logic on a promise, and there is no promise
- * under WASI or native. Asyncify and JSPI were both rejected for the
- * same reason -- they exist only in a browser, so adopting either would
- * give the server a different control flow from the browser, which is
- * the exact problem this whole effort exists to remove.
+ * Replication written the obvious way is `await call(peer, msg)`, and that
+ * suspends the logic on whatever does the waiting. This has to run where
+ * there is nothing to suspend on: a poll loop, WASI, a simulator.
  *
  * The resolution is the one bjns.h already uses for files, applied to
  * the network: C DECIDES, the host DELIVERS, C CONSUMES the answer.
@@ -26,8 +22,8 @@
  *
  * Every entry point that can arm an election timer takes `random01`
  * rather than drawing one: a node that reads its own random source is a
- * node the simulator cannot replay, and test/raft-harness.js's
- * determinism is the single biggest asset this port has.
+ * node the simulator cannot replay, and
+ * test/native/raft_sim.c's determinism is what finds the bugs.
  *
  * A correlation id, not a closure, is what ties a reply to the request
  * that caused it. That is the whole difference: a closure needs a stack
@@ -89,7 +85,7 @@ extern "C" {
 
 typedef struct raft_node raft_node;
 
-/* Roles, matching src/raft.js's ROLE. */
+/* Roles. */
 typedef enum {
     RAFT_FOLLOWER  = 0,
     RAFT_CANDIDATE = 1,
@@ -123,7 +119,7 @@ void rn_set_log(raft_node *n, elog *log);
  * `fresh` and the io behind it as its own -- both die with rn_free, as
  * an adopted install's do -- and hands the previous log back through
  * `*old` ONLY if the host had lent it; a log the node already owned (a
- * prior install's) is freed here and `*old` is NULL, exactly rn_adopt's
+ * prior install's) is freed here and `*old` is NULL, exactly rn_adopt_log's
  * rule. A host compacting locally therefore never has to know whose the
  * outgoing log was: free `*old` and close its io if non-NULL, and
  * nothing otherwise.
@@ -170,8 +166,7 @@ elog *rn_first_log(const bj_io *io);
  * mid-transfer and no closure has to survive an election.
  *
  * Without them NOTHING CHANGES: the node emits RN_EFFECT_NEEDS_SNAPSHOT
- * and the host serves the transfer itself, exactly as src/raft.js does.
- * That is what lets a C node grow this without a working host noticing.
+ * and leaves the transfer to the host.
  *
  * Both are BORROWED, like the log. The STORE is the host's to build
  * because scanning one needs a directory listing, and bj_ns deliberately
@@ -253,23 +248,7 @@ int rn_serves_snapshots(const raft_node *n);
  * this node has a namespace and a store -- and refuses it exactly as
  * before without them, so a host that serves installs itself keeps
  * working untouched.
- *
- * C PLANS, THE HOST OPENS, C EXECUTES (bjns.h). A browser cannot open a
- * file inside a synchronous call, so before handing a chunk to rn_handle
- * the host asks which files it will touch and opens those. Under WASI
- * and native the plan is pure bookkeeping -- openat is already
- * synchronous -- but the discipline is the same in both, which is the
- * whole point of having one.
- *
- *     rn_install_plan(n, msg, len, &names)   NUL-separated, pure
- *     ... host opens each name ...
- *     rn_handle(n, corr, msg, len, random01)
- *
- * The names are the store's own (snapstore.h decides them); a caller
- * only passes them back through. An empty plan means the message needs
- * no file -- it is not an install, or it is one this node will refuse.
  */
-int rn_install_plan(raft_node *n, const uint8_t *msg, uint32_t len, dbuf *out);
 
 /* Is an install being staged right now, and what boundary does it carry?
  * For a host deciding whether a close/reopen is owed, and for tests. */
@@ -278,64 +257,26 @@ uint64_t rn_install_boundary(const raft_node *n);
 
 /* ---- adopting one -------------------------------------------------------
  *
- * A committed generation is a snapshot ON DISK; adopting it is putting
- * its files onto the names the database actually opens. That is the last
- * step of an install and the only irreversible one after the manifest.
+ * A committed generation is a snapshot ON DISK; adopting it is putting its
+ * files onto the names the database opens, and rebasing the log onto its
+ * boundary. The files are the host's, which knows what a database is. The
+ * log is this node's, and it goes FIRST, so that a host need not stand still
+ * while a large snapshot is copied.
  *
- * IT RUNS BETWEEN THE HOST'S CLOSE AND ITS REOPEN. Closing and reopening
- * the database stays the host's forever -- reopening rebuilds collection
- * handles and, in a browser, needs asynchronous opens -- so the sequence
- * is exactly dc_compact_execute's:
- *
- *     RN_EFFECT_INSTALLED arrives
- *     host quiesces and CLOSES the database
- *     rn_adopt_plan(n, &names)      names every file this will touch
- *     ... host makes those resolvable ...
- *     rn_adopt(n, victims, len, &old)   ONE synchronous call
- *     host REOPENS the database, and frees `old`
- *
- * One call, because between the first restored file and the last the
- * database is neither the old one nor the new one, and nothing may
- * observe it there. A sequence of awaits would have to be held apart by
- * a host-side gate; a synchronous call cannot be interleaved at all.
- *
- * `victims` is the NUL-separated list of live files to REMOVE first --
- * the ones the new generation does not have, including stale journals,
- * which would otherwise rewind a restored file on the next recovery.
- * The host supplies it because deciding which of its files are the
- * database's is the host's knowledge, not this layer's: a Raft node has
- * no idea what a collection is. A victim that is about to be restored is
- * skipped rather than removed-then-created, which bjns.h forbids
- * outright (a deferred remove could land after the create).
- *
- * The LOG is rebased here too, which is what retires `rebaseLog`: a
- * fresh log based at the snapshot's boundary, carrying the hard state
- * forward, opened through the namespace this node already has. The one
- * it replaces is handed back through `*old` -- rn_new BORROWED that log
- * and this file has never freed one. The new log is the node's own and
- * dies with rn_free.
- *
- * Ordering is the contract, as everywhere else here: the log is rebased
- * LAST, so a failure part-way leaves a node whose files moved but whose
- * log still describes the old state -- which recovery resolves by
- * replaying, rather than a log that promises entries no file holds.
- */
-int rn_adopt_plan(raft_node *n, dbuf *out);
-int rn_adopt(raft_node *n, const char *victims, size_t victims_len, elog **old);
-
-/*
- * The other way round, for a host that would rather not stand still while a
- * large snapshot is copied: the LOG now, and the files in its own time.
- *
- * The node stands at the boundary as soon as this returns: it takes entries,
- * votes and commits, and the leader has nothing to send it twice. What does
- * not is the state machine, so the host owes three things until its files
- * are in place. It applies nothing. It has written down, durably and BEFORE
- * calling this, that its files are not to be believed, so that a restart
- * puts the generation back rather than trust them: the log no longer says
- * so. And it holds this node back from standing for election
+ * The node stands at the boundary as soon as rn_adopt_log returns: it takes
+ * entries, votes and commits, and the leader has nothing to send it twice.
+ * What does not is the state machine, so the host owes three things until its
+ * files are in place. It applies nothing. It has written down, durably and
+ * BEFORE calling this, that its files are not to be believed, so that a
+ * restart puts the generation back rather than trust them: the log no longer
+ * says so. And it holds this node back from standing for election
  * (rn_hold_campaign), since a leader that can apply nothing can serve
  * nothing.
+ *
+ * The fresh log carries the hard state forward and is opened through the
+ * namespace this node already has. The one it replaces is handed back through
+ * `*old`: rn_new BORROWED that log and this file has never freed one. The new
+ * log is the node's own and dies with rn_free.
  */
 int  rn_adopt_log(raft_node *n, elog **old);
 void rn_hold_campaign(raft_node *n, int hold);
@@ -348,7 +289,7 @@ uint64_t rn_adopt_boundary(const raft_node *n);
 
 /*
  * The log this node is using. Normally the one the caller lent it and
- * already has -- but after rn_adopt it is one the NODE opened, and a
+ * already has -- but after rn_adopt_log it is one the NODE opened, and a
  * host has no other way to reach it. Read-only in spirit: the durable
  * half of the node's state is in here (currentTerm, votedFor, the
  * entries), and a host that writes to it behind the node's back is
@@ -499,8 +440,7 @@ void rn_wake(raft_node *n, int64_t now, double random01);
  * call -- the one where that entry applies, or where this node stops
  * leading. A host that assumes rn_handle always leaves a reply in the
  * outbox will lose it, which means the conversation it arrived on has to
- * outlive the call (server/replica.c keeps a table; src/raft.js holds a
- * promise).
+ * outlive the call (server/replica.c keeps a table).
  */
 int rn_handle(raft_node *n, uint64_t corr,
               const uint8_t *msg, uint32_t len, double random01);

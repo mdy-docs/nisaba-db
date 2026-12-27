@@ -1078,8 +1078,7 @@ static int64_t latency(world *w) {
 
 /*
  * A request takes ONE answer, or one failure, and then nothing: that is
- * both transports' contract (server/peers.c's pending table, a settled
- * promise in src/raft.js), and the node counts votes on the strength of
+ * the transport's contract (server/peers.c's pending table), and the node counts votes on the strength of
  * it. Requests may still arrive twice; their second answer dies here.
  */
 static void ask(node *nd, uint64_t corr) {

@@ -17,9 +17,7 @@
 #include "raft_msg.h"
 
 /*
- * How many rounds of every seed, and how long between them --
- * src/raft-host.js's seedRequest defaults, copied because the two are
- * meant to behave the same. Twenty rounds at a quarter of a second is
+ * How many rounds of every seed, and how long between them. Twenty rounds at a quarter of a second is
  * five seconds of trying, which comfortably outlasts an election.
  */
 #define JOIN_ATTEMPTS 20

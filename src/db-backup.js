@@ -447,7 +447,7 @@ export async function restoreFromS3({ s3, instance, into, gen = null, log = () =
 /**
  * Ship a generation straight from a DIRECTORY (docs/s3-backup.md step
  * 7): the path for a member with no client wire to ask -- a JS-hosted
- * instance (connectWalInstance / connectReplicatedInstance), or a
+ * instance (connectWalInstance), or a
  * stopped server's root. The generation is immutable once committed, so
  * reading it beside a live owner is safe for the same reason the wire
  * ops are; the LIVE files are never touched. The newest generation

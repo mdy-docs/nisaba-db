@@ -58,7 +58,7 @@
  * the cursor state exists on that member and nowhere else.
  *
  * A CHANGE STREAM IS A SERVER PUSH, so GET /db/<db>/<coll>/watch is
- * Server-Sent Events (the idiom src/raft-monitor.js established here):
+ * Server-Sent Events:
  * `event: watching` once subscribed, `event: change` per change, `event:
  * end` with a reason for every way it stops. Nothing ends in silence.
  * On a replicated server the stream is RESUMABLE, by SSE's own

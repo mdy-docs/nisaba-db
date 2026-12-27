@@ -5,10 +5,8 @@
  * shared EntryLog (`__wal__.bj`, outside the orphan sweep's
  * isDbFile) and made durable (sync()) BEFORE it is applied to the
  * collections; recovery replays the committed log suffix each collection
- * hasn't seen (its appliedIndex(), roadmap step 1). The propose/apply/
- * recover machinery here is exactly what the replicated apply path will
- * run once a Raft core sits in front of it — steps 4/5 change who calls
- * it, not what it does.
+ * hasn't seen (its appliedIndex(), roadmap step 1). To replicate a
+ * database, run nisaba-server (docs/clustering.md).
  *
  * Determinism: a command must replay to the identical state on any
  * replica, so ALL nondeterminism resolves at proposal time, before the
@@ -165,10 +163,6 @@ class WalDb {
     this._collections = new Map(); // name -> WalCollection
     this._chain = Promise.resolve();
     this._broken = null; // Error that poisoned the log (failed sync), or null
-    /** Non-null while the inner Db is being swapped out under a snapshot
-     * install (ReplicatedDb): async reads await it so they can't touch a
-     * closed collection's freed WASM context mid-swap. */
-    this._readGate = null;
     this.isOpen = true;
   }
 
@@ -228,13 +222,11 @@ class WalDb {
     }
   }
 
-  /** `boundaryIndex` defaults to the log tail (single-node: quiesced
-   * means everything is applied). ReplicatedDb passes its lastApplied —
-   * an uncommitted suffix must never be baked into a snapshot -- and its
-   * member records, which the compaction may be about to drop from the log. */
-  async _snapshotLocked(boundaryIndex = null, members = null) {
+  /** Everything logged is applied (this host is quiesced here), so the
+   * boundary is the log's tail. */
+  async _snapshotLocked() {
     const log = this._log;
-    const lastIncludedIndex = boundaryIndex ?? log.lastIndex;
+    const lastIncludedIndex = log.lastIndex;
     const lastIncludedTerm = log.termAt(lastIncludedIndex);
 
     // Build the generation: every structure streams its live entries into
@@ -263,7 +255,7 @@ class WalDb {
           } else await add(ix.file, ix.rt);
         }
       }
-      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: members ? { live, members } : { live } });
+      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: { live } });
     } catch (err) {
       await tx.abort();
       throw err;
@@ -353,9 +345,7 @@ class WalDb {
    * each in order, returning per-command results. This local (single-node)
    * implementation appends all commands under one sync() (group commit)
    * and truncates a failed command — with its never-applied suffix, when
-   * `ordered` — back out of the log. ReplicatedDb overrides this with the
-   * Raft propose path (roadmap 5c): same commands, same results, but
-   * durability means a quorum and nothing is ever retracted.
+   * `ordered` — back out of the log.
    */
   async _commit(cmds, { ordered = true } = {}) {
     const first = this._propose(cmds);
@@ -378,8 +368,7 @@ class WalDb {
 
   /** Apply one logged command to the state machine — the ONLY code that
    * mutates collections, shared verbatim by the live write path and
-   * recovery replay (and, in ReplicatedDb, by every replica's apply
-   * loop).
+   * recovery replay.
    *
    * What a document command MEANS is C's (db_wal.h's dc_wal_apply, via
    * Collection.applyCommand): staging the entry's index so the
@@ -473,26 +462,16 @@ class WalCollection {
   }
 
   // ---- reads and un-logged operations: straight through -------------------
-  // Async reads await the install read-gate (see WalDb._readGate); the
-  // synchronously-shaped ones (find/aggregate cursors, watch) cannot —
-  // a cursor obtained across an install adoption window is a documented
-  // 5d hazard, not a supported operation.
-
-  async _read(fn) {
-    if (this._wal._readGate) await this._wal._readGate;
-    return fn();
-  }
-
   find(filter, options) { return this._inner.find(filter, options); }
-  findOne(filter, options) { return this._read(() => this._inner.findOne(filter, options)); }
-  findByIndex(indexName, values) { return this._read(() => this._inner.findByIndex(indexName, values)); }
-  countDocuments(filter) { return this._read(() => this._inner.countDocuments(filter)); }
-  estimatedDocumentCount() { return this._read(() => this._inner.estimatedDocumentCount()); }
-  distinct(field, filter) { return this._read(() => this._inner.distinct(field, filter)); }
+  findOne(filter, options) { return this._inner.findOne(filter, options); }
+  findByIndex(indexName, values) { return this._inner.findByIndex(indexName, values); }
+  countDocuments(filter) { return this._inner.countDocuments(filter); }
+  estimatedDocumentCount() { return this._inner.estimatedDocumentCount(); }
+  distinct(field, filter) { return this._inner.distinct(field, filter); }
   aggregate(pipeline) { return this._inner.aggregate(pipeline); }
-  explain(filter) { return this._read(() => this._inner.explain(filter)); }
+  explain(filter) { return this._inner.explain(filter); }
   watch(options) { return this._inner.watch(options); }
-  listIndexes() { return this._read(() => this._inner.listIndexes()); }
+  listIndexes() { return this._inner.listIndexes(); }
   /** Compact stays un-logged but serialized like WalDb.compact -- it
    * changes the collection's file set, which must not happen mid-snapshot. */
   compact() { return this._wal._serialize(() => this._inner.compact()); }
@@ -711,9 +690,8 @@ class WalCollection {
 /**
  * Open the snapshot store (when the provider can list files) and adopt
  * the newest entry log that opens — generation-paired logs newest first,
- * the legacy fixed-name file last. Shared by connectWal and
- * connectReplicated (src/db-replicated.js). `setHardState` is left to
- * the caller: single-node WAL pins term 1; a Raft node owns its terms.
+ * the legacy fixed-name file last. `setHardState` is left
+ * to the caller, which pins term 1.
  */
 export async function openWalStorage(provider, { snapshotPrefix = SNAP_PREFIX } = {}) {
   let store = null;
@@ -947,21 +925,15 @@ export async function restoreLatestSnapshot(provider, { snapshotPrefix = SNAP_PR
       store = new SnapshotStore(providerDirectory(provider), { prefix: LEGACY_SNAP_PREFIX });
       await store.open();
     }
-    return await restoreFromStore(provider, store);
+    if (!store.latest) throw new Error('No snapshot to restore');
+    for (const name of await provider.listFiles()) {
+      if (name === dbCatalogFile() || isDbFile(name)) await provider.deleteFile(name);
+    }
+    for (const { role, name } of store.latest.config.live) {
+      await store.copyFile(role, await provider.openFile(name, { create: true }));
+    }
+    return store.latest;
   } finally { store.close(); }
-}
-
-/** The store-half of restoreLatestSnapshot, for callers that already
- * hold an open store (the replicated install path). */
-export async function restoreFromStore(provider, store) {
-  if (!store.latest) throw new Error('No snapshot to restore');
-  for (const name of await provider.listFiles()) {
-    if (name === dbCatalogFile() || isDbFile(name)) await provider.deleteFile(name);
-  }
-  for (const { role, name } of store.latest.config.live) {
-    await store.copyFile(role, await provider.openFile(name, { create: true }));
-  }
-  return store.latest;
 }
 
 export { WalDb, WalCollection, WAL_FILE, SNAP_PREFIX, LEGACY_SNAP_PREFIX, providerDirectory };

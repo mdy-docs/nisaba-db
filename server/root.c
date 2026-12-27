@@ -167,6 +167,22 @@ int root_list_files(root_state *st, const char *db, uint32_t db_len, dbuf *out) 
     return e;
 }
 
+int root_sync_db(root_state *st, const char *db, uint32_t db_len) {
+    char path[DBI_NAME_MAX];
+    if (as_path(db, db_len, path, sizeof path) != 0) return DC_ERR_INVALID_DB_NAME;
+    int fd = openat(st->fd, path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return errno == ENOENT ? BJ_OK : BJ_ERR_STATE;
+    int e = BJ_OK;
+    if (fsync(fd) != 0) {
+        e = errno == EINVAL || errno == ENOTSUP ? BJ_OK : BJ_ERR_STATE;
+#ifdef __wasi__
+        if (errno == EBADF || errno == ENOTCAPABLE) e = BJ_OK;
+#endif
+    }
+    close(fd);
+    return e;
+}
+
 /* Everything in `fd`, then `fd`'s own entry in its parent. Bounded
  * depth, because a database directory is files and a stray directory in
  * one is somebody else's mistake rather than a structure to walk. */

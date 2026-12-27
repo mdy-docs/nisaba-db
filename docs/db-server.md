@@ -1516,14 +1516,15 @@ this.
   `commit 23232` against `last 23177`). An index below the log's *base* is a
   different matter and still halts: that is state the member needs and nothing
   can supply.
-
-  **The restore is not atomic, and does not clear its own trigger.** It
-  removes every live file and then copies the generation's back, so a crash
-  inside it leaves a directory that is neither state; the next boot reads the
-  same floor, reaches the same conclusion, and does it again, which is what
-  makes an interrupted restore recoverable rather than fatal — asserted at a
-  spread of kill offsets across the copy in `db.server.test.js`'s
-  *reconciling a generation*.
+  An interrupted restore is recoverable because it is written down:
+  `__restoring__.bj` is synced at the root before the first file is removed
+  and goes only when the last is durable, and a boot that finds it restores
+  again whatever the floor says. The floor alone cannot be asked. It is a
+  max over databases, so the first one copied back answers for all of them,
+  and the member used to serve the rest short or missing. With the marker
+  there and the generation gone, it refuses to start. Asserted at a spread
+  of kill offsets, and on a half-restored directory built by hand, in
+  `db.server.test.js`'s *reconciling a generation*.
 
   **And the instance now records an applied index of its own**
   (`server/applied.h`, `__applied__.bj` at the root — the one thing a

@@ -440,6 +440,29 @@ async function appliedMarkStore(provider, applied) {
   await handle.close();
 }
 
+/*
+ * A restore under way -- the JS half of server/applied.h's RESTORING_FILE,
+ * same file, so either host resumes what the other left. The floor is a max
+ * over databases, so the first one copied back answers for all of them: a
+ * crash part-way is invisible in the files, and has to be written down.
+ */
+const RESTORING_FILE = '__restoring__.bj';
+
+/** Was a restore of this root interrupted? Throws when it was and the
+ *  generation it needs is gone: the live files are then no state at all. */
+export async function restoreInterrupted(provider, inst) {
+  if (!(await provider.listFiles()).includes(RESTORING_FILE)) return false;
+  const gen = inst._store?.latest;
+  if (!gen || gen.lastIncludedIndex < inst._log.baseIndex) {
+    throw new Error(
+      `a restore was interrupted (${RESTORING_FILE}) and the snapshot it was copying can no ` +
+      'longer be read, so the databases here are incomplete; put the snapshot back, or start ' +
+      'from an empty directory'
+    );
+  }
+  return true;
+}
+
 export function generationCanRescue(inst, floor) {
   const gen = inst._store?.latest;
   const base = inst._log.baseIndex;
@@ -475,6 +498,11 @@ export async function connectWalInstance(provider, options = {}) {
     // log behind the replay floor is the restored-applied-state shape,
     // and left alone it poisons every write. The applied state IS a
     // snapshot through the floor; re-base the log there.
+    if (!restored && await restoreInterrupted(provider, inst)) {
+      await inst.close();
+      await restoreLatestInstanceSnapshot(provider, { snapshotPrefix });
+      return connectWalInstance(provider, { ...options, restored: true });
+    }
     const floor = await inst._appliedFloor();
     // The other direction: live files replay cannot reach. Everything is
     // closed before the generation lands on top of them — handles are
@@ -542,6 +570,9 @@ export async function restoreLatestInstanceSnapshot(provider, { snapshotPrefix =
   await store.open();
   try {
     if (!store.latest) throw new Error('No snapshot to restore');
+    const marker = await provider.openFile(RESTORING_FILE, { create: true });
+    marker.flush();
+    await marker.close();
     for (const dbName of await provider.listSubProviders()) {
       const sub = await provider.subProvider(dbName);
       for (const f of await sub.listFiles()) {
@@ -559,6 +590,7 @@ export async function restoreLatestInstanceSnapshot(provider, { snapshotPrefix =
       const sub = await provider.subProvider(name.slice(0, slash));
       await store.copyFile(role, await sub.openFile(name.slice(slash + 1), { create: true }));
     }
+    await provider.deleteFile(RESTORING_FILE);
     return store.latest;
   } finally {
     store.close();

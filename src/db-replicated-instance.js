@@ -41,7 +41,7 @@ import {
 import { RaftNode, NotLeaderError } from './raft.js';
 import { SNAP_PREFIX, openWalStorage } from './db-wal.js';
 import {
-  WalInstance, generationCanRescue, restoreLatestInstanceSnapshot, appliedMarkLoad
+  WalInstance, generationCanRescue, restoreInterrupted, restoreLatestInstanceSnapshot, appliedMarkLoad
 } from './db-wal-instance.js';
 
 /** How many recent per-entry results the state machine retains for
@@ -295,6 +295,11 @@ export async function connectReplicatedInstance(provider, options = {}) {
     const inst = new ReplicatedInstance(client, rawLog, { provider, store, dbOptions });
     // The restored-applied-state shape (connectWalInstance says why),
     // re-based before the RaftNode ever sees the log.
+    if (!restored && await restoreInterrupted(provider, inst)) {
+      await inst.close();
+      await restoreLatestInstanceSnapshot(provider, { snapshotPrefix });
+      return connectReplicatedInstance(provider, { ...options, restored: true });
+    }
     const floor = await inst._appliedFloor();
     // And the other direction: a floor below the log's BASE means replay
     // cannot reach the live state at all, and the committed generation at

@@ -208,6 +208,7 @@ struct replica {
     peers     *px;              /* borrowed; NULL is a group of one */
     root_state *rt;             /* borrowed; the directory listings */
     bj_io      log_io;          /* meaningful only while host_owns_log */
+    dbuf       log_name;        /* the file the log was opened from */
     elog      *log;             /* mirror of rn_log once the node owns it */
     int        host_owns_log;   /* 0 after an adopt or a local compaction */
     raft_node *node;
@@ -293,6 +294,7 @@ struct replica {
     int        said_no_conversation;
     int        said_no_address;
     int        said_snap_failed;
+    int        snap_owed;       /* the log starts past the last snapshot */
     conversation conv[REPLICA_MAX_CONV];
     pending    waiting[REPLICA_MAX_PENDING];
     /* The client waiting on a transferLeadership, if any: the node owns
@@ -1320,6 +1322,7 @@ static int snap_commit(replica *r) {
     const uint64_t gen = j->gen, boundary = j->boundary, bterm = j->bterm;
     const uint64_t written = sc_written(j->copy);
     if (!e) {
+        r->snap_owed = 0;
         origins_forget(r);
         r->origins = j->from;
         r->n_origins = nfiles;
@@ -1411,9 +1414,10 @@ static int snap_pump(replica *r, uint64_t now) {
     }
     if (snap_overtaken(r)) return snap_refuse_waiters(r, DC_ERR_NOT_CURRENT);
 
-    int wanted = r->snap_every && now >= r->snap_retry_at &&
+    int wanted = (r->snap_every || r->snap_owed) && now >= r->snap_retry_at &&
                  r->applied > elog_base_index(r->log) &&
-                 r->applied - elog_base_index(r->log) >= r->snap_every;
+                 (r->snap_owed ||
+                  r->applied - elog_base_index(r->log) >= r->snap_every);
     for (int i = 0; !se && i < REPLICA_MAX_PENDING; i++) {
         pending *p = &r->waiting[i];
         if (!p->used || p->done || !p->snap_floor) continue;
@@ -1510,6 +1514,8 @@ static int open_best_log(replica *r) {
                             (uint32_t)(end - at), 0, &io) == BJ_OK) {
                 elog *lg = io.size(io.ctx) > 0 ? elog_open(&io) : NULL;
                 if (lg) {
+                    r->log_name.len = 0;
+                    (void)dbuf_put(&r->log_name, cands.data + at, end - at);
                     r->log = lg;
                     r->log_io = io;
                     r->host_owns_log = 1;
@@ -1522,6 +1528,9 @@ static int open_best_log(replica *r) {
     }
     dbuf_free(&cands);
     if (r->log) return BJ_OK;
+    r->log_name.len = 0;
+    e = dbuf_put(&r->log_name, (const uint8_t *)REPLICA_WAL, strlen(REPLICA_WAL));
+    if (e) return e;
 
     /* An empty file is a new log; anything else is one to recover. Both
      * are entrylog.h's call, not this file's guess about its format. */
@@ -1618,6 +1627,35 @@ static int restore_lost(void) {
     return REPLICA_REFUSED;
 }
 
+/* Where the latest generation ends: 0 when there is none. The record itself
+ * is left in `latest`. */
+static int latest_boundary(const replica *r, dbuf *latest, uint64_t *index, uint64_t *term) {
+    int has = 0;
+    *index = *term = 0;
+    int e = sst_latest(r->store, latest, &has);
+    if (e || !has) return e;
+    const uint8_t *v; size_t vlen; int f = 0;
+    if (!obj_get_field(latest->data, latest->len,
+                       (const uint8_t *)"lastIncludedIndex", 17, &v, &vlen, &f) && f) {
+        cur vc = { v, vlen, 0 };
+        (void)read_u64(&vc, index);
+    }
+    if (!obj_get_field(latest->data, latest->len,
+                       (const uint8_t *)"lastIncludedTerm", 16, &v, &vlen, &f) && f) {
+        cur vc = { v, vlen, 0 };
+        (void)read_u64(&vc, term);
+    }
+    return BJ_OK;
+}
+
+/* How far the databases say they have got, by their own records or by the
+ * instance's (applied.h). */
+static uint64_t files_applied(const replica *r) {
+    uint64_t floor = dbi_applied_floor(r->inst), mark = 0;
+    if (applied_mark_load(r->ns, &mark) == BJ_OK && mark > floor) floor = mark;
+    return floor;
+}
+
 /*
  * A committed generation whose boundary is past the log's base is an
  * adoption that never finished: an install (or a local compaction)
@@ -1632,24 +1670,9 @@ static int restore_if_unusable(replica *r) {
     const int resuming = restoring_present(r->ns);
     if (!sst_has_latest(r->store)) return resuming ? restore_lost() : BJ_OK;
     dbuf latest = {0};
-    int has = 0;
-    int e = sst_latest(r->store, &latest, &has);
-    if (e || !has) { dbuf_free(&latest); return e; }
-
     uint64_t boundary = 0, bterm = 0;
-    {
-        const uint8_t *v; size_t vlen; int f = 0;
-        if (!obj_get_field(latest.data, latest.len,
-                           (const uint8_t *)"lastIncludedIndex", 17, &v, &vlen, &f) && f) {
-            cur vc = { v, vlen, 0 };
-            (void)read_u64(&vc, &boundary);
-        }
-        if (!obj_get_field(latest.data, latest.len,
-                           (const uint8_t *)"lastIncludedTerm", 16, &v, &vlen, &f) && f) {
-            cur vc = { v, vlen, 0 };
-            (void)read_u64(&vc, &bterm);
-        }
-    }
+    int e = latest_boundary(r, &latest, &boundary, &bterm);
+    if (e) { dbuf_free(&latest); return e; }
     const uint64_t base = elog_base_index(r->log);
     if (resuming && (!boundary || boundary < base)) {
         dbuf_free(&latest);
@@ -1664,6 +1687,18 @@ static int restore_if_unusable(replica *r) {
      * already been promised, and the generation is that state.
      */
     const int unfinished = boundary > base;
+
+    /* Unless the files are past the log's END and the generation too. An
+     * adoption leaves the log it was replacing, and nothing is applied that
+     * is not in the log, so this is a log that has been lost. The files are
+     * the newest state there is: reconcile_lost_log has them. */
+    if (unfinished && !resuming) {
+        const uint64_t at = files_applied(r);
+        if (at > elog_last_index(r->log) && at > boundary) {
+            dbuf_free(&latest);
+            return BJ_OK;
+        }
+    }
 
     /*
      * REASON TWO: the live files cannot be replayed onto AT ALL.
@@ -1829,6 +1864,100 @@ static int restore_if_unusable(replica *r) {
     if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
     if (!e) e = restoring_end(r->ns);
     return e;
+}
+
+/* A log being written to take the place of one that was lost. */
+#define REBASED_FILE "__rebased__.bj"
+
+/*
+ * THE FILES ARE AHEAD OF THE LOG. Nothing is applied before it is logged, so
+ * the log these files were written through is gone: deleted, or left behind
+ * when a database was moved here.
+ *
+ * It cannot be let stand. A new log numbers its entries from 1, and an entry
+ * at or below what the files record is one the pump takes for applied: the
+ * writes would be logged, committed and never performed, and their clients
+ * never answered, until the log had caught up.
+ *
+ * A server on its own has nobody to disagree with, so its log starts where
+ * its files are. Not if the log holds writes: those are later than whatever
+ * was lost, and dropping them is not this function's to decide. Nor in a
+ * cluster, where the others hold the log, and what these files are is
+ * something no member can check.
+ */
+static int reconcile_lost_log(replica *r) {
+    const uint64_t at = files_applied(r), last = elog_last_index(r->log);
+    if (at <= last) return BJ_OK;
+
+    uint32_t mlen = 0, count = 0;
+    const uint8_t *ms = members_of(r, &mlen);
+    cur c = { ms, mlen, 0 };
+    if (!ms || array_begin(&c, &count)) return BJ_ERR_STATE;
+    if (count != 1) {
+        fprintf(stderr, "nisaba: refusing to start: the databases here have applied entry"
+                        " %llu and the log ends at %llu, so this member's log has been"
+                        " lost. Empty this directory and join the cluster again; to start"
+                        " a new cluster from these databases, start one member on its own"
+                        " and join the others to it.\n",
+                (unsigned long long)at, (unsigned long long)last);
+        fflush(stderr);
+        return REPLICA_REFUSED;
+    }
+    dbuf name = {0};
+    int e = sst_has_latest(r->store)
+                ? sst_log_name(r->store, sst_latest_gen(r->store), &name)
+                : dbuf_put(&name, r->log_name.data, r->log_name.len);
+    for (uint64_t i = elog_base_index(r->log) + 1; !e && i <= last; i++) {
+        uint64_t term = 0;
+        int type = 0;
+        const uint8_t *p = NULL;
+        size_t plen = 0;
+        e = elog_get(r->log, i, &term, &type, &p, &plen);
+        if (e || type != EL_NORMAL) continue;
+        fprintf(stderr, "nisaba: refusing to start: the databases here have applied entry"
+                        " %llu and the log ends at %llu, so it is not the log they were"
+                        " written through, and it holds writes they do not have. Put the"
+                        " right log back, or move this one (%.*s) out of the directory to"
+                        " go on without those writes.\n",
+                (unsigned long long)at, (unsigned long long)last,
+                (int)r->log_name.len, (const char *)r->log_name.data);
+        fflush(stderr);
+        e = REPLICA_REFUSED;
+    }
+
+    /* Written whole beside the log and then renamed over it, so a crash
+     * leaves this to be done again or done. */
+    const uint32_t tmp_len = (uint32_t)strlen(REBASED_FILE);
+    elog *fresh = NULL, *old = NULL;
+    bj_io io;
+    if (!e) e = r->ns->open(r->ns->ctx, REBASED_FILE, tmp_len, BJ_NS_CREATE | BJ_NS_TRUNC, &io);
+    if (!e) {
+        const uint64_t term = elog_current_term(r->log);
+        e = rn_rebase_log(r->log, &io, at, term ? term : 1, &fresh);
+        elog_free(fresh);
+        fresh = NULL;
+        if (io.close) io.close(io.ctx);
+    }
+    if (!e) e = instns_rename(r->ns, REBASED_FILE, tmp_len,
+                              (const char *)name.data, (uint32_t)name.len);
+    if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
+    if (!e) e = r->ns->open(r->ns->ctx, (const char *)name.data, (uint32_t)name.len, 0, &io);
+    if (!e && !(fresh = elog_open(&io))) {
+        if (io.close) io.close(io.ctx);
+        e = BJ_ERR_STATE;
+    }
+    dbuf_free(&name);
+    if (e) return e;
+    rn_swap_log(r->node, fresh, &io, &old);
+    elog_free(old);
+    if (r->log_io.close) r->log_io.close(r->log_io.ctx);
+    memset(&r->log_io, 0, sizeof r->log_io);
+    r->log = fresh;
+    r->host_owns_log = 0;
+    fprintf(stderr, "nisaba: the databases here have applied entry %llu and their log is"
+                    " gone; starting a new one from there\n", (unsigned long long)at);
+    fflush(stderr);
+    return BJ_OK;
 }
 
 /* Crashed attempts and superseded generations, swept at open the way
@@ -2277,16 +2406,17 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     if (e) {
         if (r->log) elog_free(r->log);
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
+        dbuf_free(&r->log_name);
         sst_free(r->store);
         free(r);
         return e;
     }
-    startup_sweep(r);
 
     r->node = rn_new(self_id, r->log);
     if (!r->node) {
         elog_free(r->log);
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
+        dbuf_free(&r->log_name);
         sst_free(r->store);
         free(r);
         return BJ_ERR_OOM;
@@ -2372,7 +2502,17 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     /* Whose cluster this is, and whether it already exists somewhere
      * else. Before anything is served, and before a vote can be cast. */
     e = settle_group(r, members != NULL, group);
+    if (!e) e = reconcile_lost_log(r);
     if (e) { replica_close(r); return e; }
+    startup_sweep(r);       /* which keeps the log just settled on */
+    {
+        dbuf latest = {0};
+        uint64_t boundary = 0, bterm = 0;
+        e = latest_boundary(r, &latest, &boundary, &bterm);
+        dbuf_free(&latest);
+        if (e) { replica_close(r); return e; }
+        r->snap_owed = elog_base_index(r->log) > boundary;
+    }
 
     /*
      * Where the database already is. Both numbers are the host's to
@@ -2552,6 +2692,7 @@ void replica_close(replica *r) {
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
     }
     dbuf_free(&r->builds);
+    dbuf_free(&r->log_name);
     sst_free(r->store);
     free(r);
 }

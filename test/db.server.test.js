@@ -15,7 +15,7 @@
  * does not build the server, the same way it does not build the WASM
  * module. CI builds both and then runs this.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -6509,6 +6509,126 @@ describe.each(ENGINES.filter((e) => e.ready() && e.threads))(
         await client.close();
       } finally { proc.kill('SIGKILL'); }
     });
+  });
+
+/*
+ * A log that has been lost, or that these databases were never written
+ * through. New entries are numbered from the log's end, and one at or below
+ * what the files record is taken for applied: a write there was logged,
+ * committed, never performed and never answered.
+ */
+describe.each(ENGINES.filter((e) => e.ready()))(
+  'nisaba-server: databases ahead of their log ($name)', (engine) => {
+    const SLOT = nextPort(100);
+    const DOCS = 12;
+    let running = [];
+    const boot = async (port, args, dir = null) => {
+      const s = await startServer(engine, port, args, dir ? 0 : -1, dir);
+      running.push(s.proc);
+      return s;
+    };
+    const stop = async (proc) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      const gone = new Promise((r) => proc.once('exit', r));
+      proc.kill('SIGKILL');
+      await gone;
+    };
+    afterEach(async () => { for (const p of running) await stop(p); running = []; });
+
+    const within = (p, what) => Promise.race([p, new Promise((_, no) =>
+      setTimeout(() => no(new Error(`${what}: no answer`)), 5000))]);
+    const each = async (coll, from, to) => { for (let n = from; n < to; n++) await coll.insertOne({ n }); };
+    const lose = (dir, pattern) => {
+      const names = fs.readdirSync(dir).filter((f) => pattern.test(f));
+      expect(names.length).toBeGreaterThan(0);
+      for (const f of names) fs.rmSync(path.join(dir, f));
+    };
+    /* A server with DOCS documents, stopped, and its directory. */
+    const written = async (port, { snapshotAt = -1 } = {}) => {
+      const { proc, dir } = await boot(port, ['--raft', '1']);
+      const c = await connectServer(port);
+      const coll = c.db(DB).collection('c');
+      for (let n = 0; n < DOCS; n++) {
+        if (n === snapshotAt) await c.snapshot();
+        await coll.insertOne({ n });
+      }
+      await c.close();
+      await stop(proc);
+      return dir;
+    };
+
+    it('performs the writes that follow, across restarts, and can still be joined', async () => {
+      const dir = await written(SLOT);
+      lose(dir, /^__wal__/);
+      const args = ['--raft', '1', '--raft-port', String(SLOT + 10)];
+      let s = await boot(SLOT, args, dir);
+      expect(s.stderr()).toMatch(/their log is gone; starting a new one from there/);
+      let c = await connectServer(SLOT);
+      await within(each(c.db(DB).collection('c'), DOCS, DOCS + 5), 'a write');
+      expect(await c.db(DB).collection('c').countDocuments({})).toBe(DOCS + 5);
+      await c.close();
+      await stop(s.proc);
+
+      s = await boot(SLOT, args, dir);
+      expect(s.stderr()).not.toMatch(/their log is gone/);
+      c = await connectServer(SLOT);
+      const coll = c.db(DB).collection('c');
+      expect(await coll.countDocuments({})).toBe(DOCS + 5);
+      await within(each(coll, DOCS + 5, DOCS + 6), 'a write after a restart');
+
+      /* The new log does not reach back to the beginning, so a joiner needs
+       * a snapshot, and there was none. */
+      await boot(SLOT + 1, ['--raft', '2', '--raft-port', String(SLOT + 11),
+        '--join', `127.0.0.1:${SLOT + 10}`]);
+      const j = await connectServer(SLOT + 1);
+      for (const end = Date.now() + 15000; ;) {
+        const n = await j.db(DB).collection('c').countDocuments({}, { stale: true }).catch(() => -1);
+        if (n === DOCS + 6) break;
+        if (Date.now() > end) throw new Error(`the joiner has ${n} of ${DOCS + 6}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await j.close();
+      await c.close();
+    }, 90000);
+
+    it('keeps what the databases have when only an older snapshot is left', async () => {
+      const dir = await written(SLOT + 20, { snapshotAt: 5 });
+      lose(dir, /^__(wal__|snap__-log-)/);
+      for (let round = 0; round < 2; round++) {
+        const s = await boot(SLOT + 20, ['--raft', '1'], dir);
+        const c = await connectServer(SLOT + 20);
+        const coll = c.db(DB).collection('c');
+        expect(await coll.countDocuments({})).toBe(DOCS + round);
+        await within(each(coll, DOCS + round, DOCS + round + 1), 'a write');
+        await c.close();
+        await stop(s.proc);
+      }
+    }, 60000);
+
+    it('refuses a log that holds writes the databases do not have', async () => {
+      const dir = await written(SLOT + 30);
+      const other = await boot(SLOT + 31, ['--raft', '1']);
+      const c = await connectServer(SLOT + 31);
+      await c.db(DB).collection('c').insertOne({ other: true });
+      await c.close();
+      await stop(other.proc);
+      fs.copyFileSync(path.join(other.dir, '__wal__.bj'), path.join(dir, '__wal__.bj'));
+      await expect(boot(SLOT + 30, ['--raft', '1'], dir)).rejects.toThrow(
+        /refusing to start.*it is not the log they were written through.*__wal__\.bj/s);
+      lose(dir, /^__wal__/);
+      await boot(SLOT + 30, ['--raft', '1'], dir);
+      const again = await connectServer(SLOT + 30);
+      expect(await again.db(DB).collection('c').countDocuments({})).toBe(DOCS);
+      await again.close();
+    }, 60000);
+
+    it('refuses to be a member of a larger cluster', async () => {
+      const dir = await written(SLOT + 40);
+      lose(dir, /^__wal__/);
+      await expect(boot(SLOT + 40, ['--raft', '1', '--raft-port', String(SLOT + 50),
+        '--peer', `2@127.0.0.1:${SLOT + 51}`], dir)).rejects.toThrow(
+        /refusing to start.*this member's log has been lost/s);
+    }, 60000);
   });
 
 /*

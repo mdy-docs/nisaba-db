@@ -943,7 +943,7 @@ static int host_adopt(world *w, node *nd) {
     if (!(nd->stage = sc_new(&nd->ns, NULL))) die_oom();
     dbuf name = {0};
     for (int i = 0; !e && i < 2; i++) {
-        char role[3] = { 'f', (char)('0' + i), 0 }, to[24];
+        char role[3] = { 'f', (char)('0' + i), 0 }, to[32];
         uint32_t len = stage_name(to, sizeof to, i);
         bj_io io;
         name.len = 0;
@@ -961,7 +961,7 @@ static int host_adopt(world *w, node *nd) {
 static int host_adopted(world *w, node *nd) {
     static const char *const LIVE[2] = { LIVE_NAME, AUX_NAME };
     for (int i = 0; i < 2; i++) {
-        char from[24];
+        char from[32];
         stage_name(from, sizeof from, i);
         int e = disk_replace(&nd->disk, from, LIVE[i]);
         if (e) return e;

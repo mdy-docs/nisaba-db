@@ -76,4 +76,17 @@ int group_store(bj_ns *ns, uint64_t group);
  * "cannot open the log: builder state error". */
 #define GROUP_MAX ((1ull << 53) - 1)
 
+/*
+ * The member set a join answered with, kept for a restart that is told
+ * nothing. Until the CONFIG entry naming this member has reached its own
+ * log, nothing else on its disk says it is in a cluster at all, and a
+ * member that knows only itself is a majority of one.
+ *
+ * joined_load appends the records array to `out`, and nothing if there is
+ * no such file. BJ_ERR_STATE for one that cannot be read.
+ */
+#define JOINED_FILE "__joined__.bj"
+int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len);
+int joined_load(bj_ns *ns, dbuf *out);
+
 #endif /* NISABA_SERVER_GROUP_H */

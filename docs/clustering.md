@@ -35,9 +35,9 @@ which fires the `onConfig` hook with the full record list:
 - **apply** — a CONFIG entry committing (the etcd convention: adopted
   when applied, one change in flight at a time, committed under the
   *old* quorum),
-- **restart** — the log is scanned for the last CONFIG entry, which
-  wins over the static `peers` (so a stale boot config cannot regress
-  a cluster),
+- **restart** — the last CONFIG entry in the log known to have committed,
+  or the set its snapshot recorded, wins over the static `peers` (so a
+  stale boot config cannot regress a cluster),
 - **snapshot install** — the leader's manifest carries the records, so
   a blank-disk member learns the whole cluster shape with its data.
 
@@ -105,8 +105,13 @@ into the first CONFIG entry a join creates, which is how the second
 joiner's redirect (and every later member) learns where you live.
 
 **Restarts need no join.** A node that has been a member boots from its
-own disk: the log's CONFIG entry restores ids and addresses (even with
-an empty bootstrap `peers`), and it rejoins replication as itself.
+own disk: the log's CONFIG entry, or the snapshot below it, restores ids
+and addresses (even with an empty bootstrap `peers`), and it rejoins
+replication as itself. Before either has reached it, `nisaba-server` goes
+by the set its join answered with, which it keeps in `__joined__.bj`. An
+embedded `RaftNode` has nowhere to keep that: until a joiner has caught up,
+its host must pass the set `joinGroup` returned as `peers` on a restart too,
+or it will take itself for a cluster of one.
 
 **Replacing a dead node** is either flavor: boot a blank disk with the
 dead node's id (the leader detects the regression and snapshot-installs

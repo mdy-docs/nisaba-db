@@ -149,11 +149,13 @@ writes, compaction, membership changes. `--sim-seed N` replays one seed with
 a trace. The host's half (`server/replica.c`) is restated in the simulator,
 not run, so a rule changed there has to be changed in both.
 
-It found these, all fixed. The first two were also reproduced on the real
+It found these, all fixed. The first three were also reproduced on the real
 server, and `test/db.membership.test.js` holds them there.
 
 - A restart forgot a membership change its log was compacted past, and could
   split a cluster. Manifests now record the member set (`config.members`).
+- A joiner restarted before it had caught up elected itself a cluster of one.
+  The set its join answered with is now on its disk (`__joined__.bj`).
 - A restarted single voter never spoke to its learner.
 - Replacing a log (compaction, install, a boot finishing either) could lose
   acknowledged entries or the vote, or keep a log the snapshot disagreed

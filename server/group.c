@@ -1,6 +1,7 @@
 /* server/group.c — see group.h. */
 #include "group.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "binjson.h"
@@ -66,5 +67,45 @@ int group_store(bj_ns *ns, uint64_t group) {
         if (io.close) io.close(io.ctx);
     }
     bj_builder_free(b);
+    return e;
+}
+
+int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len) {
+    bj_builder *b = bj_builder_new();
+    if (!b) return BJ_ERR_OOM;
+    int e = bj_begin_object(b);
+    if (!e) e = bj_put_key(b, (const uint8_t *)"members", 7);
+    if (!e) e = bj_put_raw(b, members, len);
+    if (!e) e = bj_end_object(b);
+    size_t n = 0;
+    const uint8_t *p = e ? NULL : bj_builder_data(b, &n);
+    if (!e && !p) e = BJ_ERR_STATE;
+    bj_io io;
+    if (!e) e = ns->open(ns->ctx, JOINED_FILE, (uint32_t)strlen(JOINED_FILE),
+                         BJ_NS_CREATE | BJ_NS_TRUNC, &io);
+    if (!e) {
+        e = io.write(io.ctx, 0, p, (uint32_t)n);
+        if (!e && io.sync) e = io.sync(io.ctx);
+        if (io.close) io.close(io.ctx);
+        if (!e && ns->sync) e = ns->sync(ns->ctx);
+    }
+    bj_builder_free(b);
+    return e;
+}
+
+int joined_load(bj_ns *ns, dbuf *out) {
+    bj_io io;
+    if (ns->open(ns->ctx, JOINED_FILE, (uint32_t)strlen(JOINED_FILE), 0, &io)) return BJ_OK;
+    const uint64_t size = io.size(io.ctx);
+    int e = size && size < (1u << 20) ? BJ_OK : BJ_ERR_STATE;
+    uint8_t *bytes = e ? NULL : (uint8_t *)malloc((size_t)size);
+    if (!e && !bytes) e = BJ_ERR_OOM;
+    if (!e && io.read(io.ctx, 0, bytes, (uint32_t)size) != (int64_t)size) e = BJ_ERR_STATE;
+    if (io.close) io.close(io.ctx);
+    const uint8_t *v; size_t vlen; int found = 0;
+    if (!e && (obj_get_field(bytes, (size_t)size, (const uint8_t *)"members", 7,
+                             &v, &vlen, &found) || !found)) e = BJ_ERR_STATE;
+    if (!e) e = dbuf_put(out, v, vlen);
+    free(bytes);
     return e;
 }

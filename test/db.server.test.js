@@ -576,7 +576,7 @@ describe.each(ENGINES.filter((e) => e.ready()))(
       const proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
       let err = '';
       proc.stderr.on('data', (d) => { err += String(d); });
-      const code = await new Promise((r) => proc.once('exit', r));
+      const code = await new Promise((r) => proc.once('close', r));
       expect(code).not.toBe(0);
       expect(err).toMatch(/is a DATABASE, not a directory of them/);
       expect(err).toMatch(/subdirectory named for the database/);
@@ -1347,7 +1347,9 @@ for (const engine of ENGINES) {
         const proc = spawn(cmd, cleaned, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
         let err = '';
         proc.stderr.on('data', (d) => { err += String(d); });
-        proc.once('exit', (code) => resolve({ code, err }));
+        /* 'close', here and wherever the output is what is asked about: 'exit'
+         * can come before the last of stderr has been read. */
+        proc.once('close', (code) => resolve({ code, err }));
       });
       const wild = await run(['--raft', '1', '--raft-port', String(nextPort() + 20),
                               '--raft-bind', '0.0.0.0']);
@@ -1385,7 +1387,7 @@ for (const engine of ENGINES) {
       const proc = spawn(cmd, cleaned, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
       let err = '';
       proc.stderr.on('data', (d) => { err += String(d); });
-      proc.once('exit', (code) => resolve({ code, err }));
+      proc.once('close', (code) => resolve({ code, err }));
     });
 
     it('refuses a clock it could not hold a leader on', async () => {
@@ -1603,7 +1605,7 @@ for (const engine of ENGINES) {
           const proc = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
           let text = '';
           proc.stderr.on('data', (d) => { text += String(d); });
-          proc.once('exit', () => resolve(text));
+          proc.once('close', () => resolve(text));
         });
         expect(err).toMatch(/--read-threads is not available in this build/);
         return;
@@ -3392,7 +3394,7 @@ for (const engine of ENGINES) {
       const proc = spawn(cmd, cleaned, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
       let err = '';
       proc.stderr.on('data', (d) => { err += String(d); });
-      proc.once('exit', (code) => resolve({ code, err }));
+      proc.once('close', (code) => resolve({ code, err }));
     });
 
     const write = async (name, tries = 100) => {

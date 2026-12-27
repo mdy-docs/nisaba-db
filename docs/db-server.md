@@ -271,6 +271,10 @@ there is nobody to hear from.
 what the member is: `{ pong, role, leaderId, applied, commit, base,
 last }`. It is
 how you watch a cluster replicate now that followers do not serve data.
+`restoring: true` says a snapshot from the leader is being put in place:
+the log has moved to it, `applied` has not, and so is below `base`. The
+member still acknowledges entries, votes and answers stale reads from the
+state it had; it does not stand for election until the files are in.
 Those numbers report and promise nothing — `applied` is that member's
 own floor when it was asked, which is precisely the number that may not
 be used to serve a read.

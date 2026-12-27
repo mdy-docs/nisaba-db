@@ -89,4 +89,17 @@ int group_store(bj_ns *ns, uint64_t group);
 int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len);
 int joined_load(bj_ns *ns, dbuf *out);
 
+/*
+ * The member set a restored backup was started with, and the index the backup
+ * ends at. A snapshot names the cluster it was taken in; a copy of one, started
+ * by itself, is a new cluster. This is what says so on every later boot, until
+ * a snapshot of the new cluster's own replaces it.
+ *
+ * founded_load leaves *at zero when there is no such file. BJ_ERR_STATE for
+ * one that cannot be read.
+ */
+#define FOUNDED_FILE "__founded__.bj"
+int founded_store(bj_ns *ns, uint64_t at, const uint8_t *members, uint32_t len);
+int founded_load(bj_ns *ns, uint64_t *at, dbuf *members);
+
 #endif /* NISABA_SERVER_GROUP_H */

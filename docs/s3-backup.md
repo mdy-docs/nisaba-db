@@ -234,8 +234,15 @@ Two different failures, and only one of them touches S3:
   restore leaves files with no manifest — the crashed-attempt shape
   the store's own startup sweep already handles ("never existed").
 
-The restored process is a **new cluster of one**; grow it with
-`--join` from blank members. Restoring beside a still-live cluster is
+The restored process is a **new cluster of one**, under any `--raft` id and
+whatever cluster the backup was taken in; grow it with `--join` from blank
+members. The snapshot names its old cluster's members, and the server passes
+over them because the directory holds a backup and nothing else: no log, no
+database. It goes by its own flags and keeps them in `__founded__.bj`, until
+the first snapshot of its own names the new members. So restore into an empty
+directory, and never delete everything but the snapshots from a member's: that
+looks like a backup too, and the member would leave its cluster and start
+another. Restoring beside a still-live cluster is
 refused by design, not by code: if a cluster is alive it needs no S3,
 and a rewound member beside a live majority is how split brain is
 manufactured.

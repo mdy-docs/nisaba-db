@@ -74,7 +74,9 @@ and no `--peer`. It is a cluster of one, and others join it.
 own disk: the log's CONFIG entry, or the snapshot below it, restores ids
 and addresses (even with no `--peer`), and it rejoins
 replication as itself. Before either has reached it, `nisaba-server` goes
-by the set its join answered with, which it keeps in `__joined__.bj`.
+by the set its join answered with, which it keeps in `__joined__.bj`. A server
+started on a restored backup is a new cluster, and goes by its own flags
+(`docs/s3-backup.md`).
 
 **Replacing a dead node** is either flavor: boot a blank disk with the
 dead node's id (the leader detects the regression and snapshot-installs

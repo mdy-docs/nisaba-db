@@ -684,6 +684,8 @@ static int adopt_config(replica *r, const uint8_t *payload, uint32_t len,
     return sync_peers(r);
 }
 
+static int latest_boundary(const replica *r, dbuf *latest, uint64_t *index, uint64_t *term);
+
 /*
  * The set as of the snapshot the log starts at: what stands in for every
  * CONFIG entry compacted away. A generation written before manifests
@@ -691,9 +693,30 @@ static int adopt_config(replica *r, const uint8_t *payload, uint32_t len,
  * list went missing from one that never had another -- so it says so.
  */
 static int adopt_from_snapshot(replica *r) {
-    dbuf latest = {0};
+    dbuf latest = {0}, founded = {0};
     int has = 0;
-    int e = sst_latest(r->store, &latest, &has);
+    uint64_t at = 0, end = 0, eterm = 0;
+    int e = founded_load(r->ns, &at, &founded);
+    if (e == BJ_ERR_STATE) {
+        fprintf(stderr, "nisaba: refusing to start: this directory was started from a backup,"
+                        " and the record of its members (%s) cannot be read. Restore the"
+                        " backup again.\n", FOUNDED_FILE);
+        fflush(stderr);
+        e = REPLICA_REFUSED;
+    }
+    if (!e) e = latest_boundary(r, &latest, &end, &eterm);
+    /* The snapshot is still the backup this cluster was started from, and
+     * the members it names are another cluster's. */
+    if (!e && at && at >= end) {
+        e = rn_set_members(r->node, founded.data, (uint32_t)founded.len);
+        if (!e) { r->config_index = at; r->snap_owed = 1; }
+        dbuf_free(&founded);
+        dbuf_free(&latest);
+        return e;
+    }
+    dbuf_free(&founded);
+    latest.len = 0;
+    if (!e) e = sst_latest(r->store, &latest, &has);
     if (!e && has) {
         const uint8_t *cfg, *ms, *v; size_t clen, mlen, vlen; int found = 0;
         uint64_t boundary = 0;
@@ -2366,6 +2389,67 @@ static int settle_group(replica *r, int joined, uint64_t given) {
     return BJ_OK;
 }
 
+/* The set this process's own flags describe: itself, and every --peer. */
+static int bootstrap_set(uint64_t self_id, const peers *px, dbuf *out) {
+    bj_builder *b = bj_builder_new();
+    if (!b) return BJ_ERR_OOM;
+    int e = bj_begin_array(b);
+    if (!e) e = put_member(b, self_id, peers_self_host(px), peers_self_port(px));
+    for (uint32_t i = 0; !e && px && i < peers_count(px); i++)
+        e = put_member(b, peers_id_at(px, i), peers_host_at(px, i), peers_port_at(px, i));
+    if (!e) e = bj_end_array(b);
+    if (!e) e = bj_builder_error(b);
+    size_t len = 0;
+    const uint8_t *d = e ? NULL : bj_builder_data(b, &len);
+    if (!e) e = d ? dbuf_put(out, d, len) : BJ_ERR_STATE;
+    bj_builder_free(b);
+    return e;
+}
+
+/*
+ * A RESTORED BACKUP IS A NEW CLUSTER (docs/s3-backup.md), whatever cluster it
+ * was taken in. Its snapshot names that one's members, and a server going by
+ * them waits for the votes of machines that are gone, or finds that it is not
+ * one of them.
+ *
+ * What a restore leaves is a snapshot and nothing else. A member always has a
+ * log, from its first boot, and an install or a compaction keeps the old one
+ * until the new is durable. So: no log, no database, and none of the records
+ * a member keeps beside them.
+ *
+ * Written before the log is, because the log is what ends the evidence.
+ */
+static int found_from_backup(replica *r, const uint8_t *members, uint32_t len) {
+    dbuf latest = {0}, listing = {0}, logs = {0};
+    uint64_t at = 0, term = 0;
+    int e = latest_boundary(r, &latest, &at, &term);
+    dbuf_free(&latest);
+    if (e || !at || files_applied(r)) return e;
+
+    e = root_list_files(r->rt, NULL, 0, &listing);
+    if (!e) e = sst_log_candidates(r->store, listing.data, (uint32_t)listing.len, &logs);
+    int only = !e && !logs.len;
+    const size_t plen = strlen(REPLICA_SNAP_PREFIX), flen = strlen(FOUNDED_FILE);
+    for (size_t i = 0; only && i < listing.len; ) {
+        const char *name = (const char *)listing.data + i;
+        size_t n = 0;
+        while (i + n < listing.len && name[n]) n++;
+        if (n > 2 && !memcmp(name, "__", 2) &&
+            !(n > plen && !memcmp(name, REPLICA_SNAP_PREFIX, plen)) &&
+            !(n == flen && !memcmp(name, FOUNDED_FILE, flen))) only = 0;
+        i += n + 1;
+    }
+    dbuf_free(&logs);
+    dbuf_free(&listing);
+    if (e || !only) return e;
+    e = founded_store(r->ns, at, members, len);
+    if (e) return e;
+    fprintf(stderr, "nisaba: this directory holds a backup and nothing else; starting a new"
+                    " cluster from it at entry %llu\n", (unsigned long long)at);
+    fflush(stderr);
+    return BJ_OK;
+}
+
 int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
                  const uint8_t *members, uint32_t members_len,
                  uint64_t now, root_state *rt, uint64_t snapshot_entries,
@@ -2400,13 +2484,19 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
      * them -- the order IS the naming rule replica.h states. All of it
      * before the node exists, and before any database opens: a restore
      * replaces the very files a database handle would be positioned in. */
-    int e = store_scan_adopt(r);
+    dbuf bootstrap = {0};
+    int e = bootstrap_set(self_id, px, &bootstrap);
+    if (!e) e = store_scan_adopt(r);
+    if (!e) e = found_from_backup(r, members && members_len ? members : bootstrap.data,
+                                  members && members_len ? members_len
+                                                         : (uint32_t)bootstrap.len);
     if (!e) e = open_best_log(r);
     if (!e) e = restore_if_unusable(r);
     if (e) {
         if (r->log) elog_free(r->log);
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
         dbuf_free(&r->log_name);
+        dbuf_free(&bootstrap);
         sst_free(r->store);
         free(r);
         return e;
@@ -2414,6 +2504,7 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
 
     r->node = rn_new(self_id, r->log);
     if (!r->node) {
+        dbuf_free(&bootstrap);
         elog_free(r->log);
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
         dbuf_free(&r->log_name);
@@ -2470,22 +2561,10 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     } else if (joined.len) {
         e = rn_set_members(r->node, joined.data, (uint32_t)joined.len);
     } else {
-        bj_builder *b = bj_builder_new();
-        if (!b) { replica_close(r); return BJ_ERR_OOM; }
-        e = bj_begin_array(b);
-        if (!e) e = put_member(b, self_id, peers_self_host(px), peers_self_port(px));
-        for (uint32_t i = 0; !e && px && i < peers_count(px); i++)
-            e = put_member(b, peers_id_at(px, i), peers_host_at(px, i), peers_port_at(px, i));
-        if (!e) e = bj_end_array(b);
-        if (!e) e = bj_builder_error(b);
-        if (!e) {
-            size_t len = 0;
-            const uint8_t *d = bj_builder_data(b, &len);
-            e = d ? rn_set_members(r->node, d, (uint32_t)len) : BJ_ERR_STATE;
-        }
-        bj_builder_free(b);
+        e = rn_set_members(r->node, bootstrap.data, (uint32_t)bootstrap.len);
     }
     dbuf_free(&joined);
+    dbuf_free(&bootstrap);
     if (e) { replica_close(r); return e; }
 
     /*
@@ -2511,7 +2590,7 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
         e = latest_boundary(r, &latest, &boundary, &bterm);
         dbuf_free(&latest);
         if (e) { replica_close(r); return e; }
-        r->snap_owed = elog_base_index(r->log) > boundary;
+        if (elog_base_index(r->log) > boundary) r->snap_owed = 1;
     }
 
     /*

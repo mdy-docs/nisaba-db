@@ -17,7 +17,7 @@
  * quiet — are tested against the real client, which lives in the
  * consumer that owns it (nisaba-web's test/s3-client.test.js).
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -30,7 +30,7 @@ import {
 } from '../src/db-backup.js';
 import { portAllocator } from './helpers/ports.js';
 
-const NATIVE = 'build/lib/nisaba-server';
+const NATIVE = process.env.NISABA_SERVER_BIN || 'build/lib/nisaba-server';
 const haveNative = fs.existsSync(NATIVE);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nextPort = portAllocator('db.backup');
@@ -155,9 +155,9 @@ describe.skipIf(!haveNative)('the restore half: S3 back to a serving member', ()
   let s3 = null;
   let counts = null;   // the live truth the restore must reproduce
 
-  const startAt = async (dir, p) => {
+  const startAt = async (dir, p, args = ['--raft', '1']) => {
     const proc = spawn(path.resolve(NATIVE),
-      ['--port', String(p), '--raft', '1'],
+      ['--port', String(p), ...args],
       { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     proc.stderr.on('data', (c) => { stderr += c; });
@@ -223,6 +223,103 @@ describe.skipIf(!haveNative)('the restore half: S3 back to a serving member', ()
     }
     fs.rmSync(path.dirname(into), { recursive: true, force: true });
   }, 60000);
+
+  /*
+   * A snapshot names the cluster it was taken in. Those members are not who
+   * the restored copy is: going by them, it waited for votes that could not
+   * come, or found that it was not one of them.
+   */
+  describe('is a new cluster, whatever cluster the backup was taken in', () => {
+    const base = nextPort(60);
+    let running = [];
+    let tmp = null;
+    beforeEach(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nisaba-restore-new-')); });
+    const stop = async (m) => {
+      await m.client.close().catch(() => {});
+      if (m.proc.exitCode === null && m.proc.signalCode === null) {
+        const gone = new Promise((r) => m.proc.once('exit', r));
+        m.proc.kill('SIGKILL');
+        await gone;
+      }
+      running = running.filter((x) => x !== m);
+    };
+    afterEach(async () => {
+      for (const m of running) await stop(m);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    });
+    const up = async (dir, p, args) => {
+      fs.mkdirSync(dir, { recursive: true });
+      const m = await startAt(dir, p, args);
+      running.push(m);
+      return m;
+    };
+    const until = async (what, fn) => {
+      for (const end = Date.now() + 10000; ;) {
+        const got = await fn();
+        if (got) return got;
+        if (Date.now() > end) throw new Error(`never happened: ${what}`);
+        await sleep(50);
+      }
+    };
+    const leads = (m) => until('it leads', async () => (await m.client.ping()).role === 'leader');
+    const things = (m) => m.client.db('app').collection('things');
+    const backUp = async (m, port) => {
+      const s3 = memoryS3();
+      await new BackupAgent({ client: m.client, s3, instance: 'x', member: `127.0.0.1:${port}` }).once();
+      return s3;
+    };
+
+    it('under an id the backup has never heard of, across restarts', async () => {
+      const into = path.join(tmp, 'new');
+      await restoreFromS3({ s3, instance: 'dr', into });
+      for (let round = 0; round < 3; round++) {
+        const m = await up(into, base, ['--raft', '7']);
+        expect(/starting a new cluster from it/.test(m.errors())).toBe(round === 0);
+        await leads(m);
+        const users = m.client.db('appa').collection('users');
+        expect(await users.countDocuments({})).toBe(counts.appa + round);
+        await users.insertOne({ round });
+        await stop(m);
+      }
+    }, 60000);
+
+    it('from one member of three, and grows back under the ids it had', async () => {
+      const args = (n) => ['--raft', String(n), '--raft-port', String(base + 10 + n),
+        ...[1, 2, 3].filter((o) => o !== n).flatMap((o) => ['--peer', `${o}@127.0.0.1:${base + 10 + o}`])];
+      const old = [];
+      for (const n of [1, 2, 3]) old.push(await up(path.join(tmp, `old${n}`), base + n, args(n)));
+      const findLeader = () => until('a leader', async () => {
+        for (const m of old) if ((await m.client.ping()).role === 'leader') return m;
+        return null;
+      });
+      /* On a slow machine the lead can move between the two. */
+      for (let n = 0; n < 5; n++)
+        await until('a write', async () => things(await findLeader()).insertOne({ n })
+          .catch((e) => { if (/safe to retry|not the leader/.test(e.message)) return null; throw e; }));
+      const leader = await findLeader();
+      await leader.client.snapshot();
+      const copy = await backUp(leader, base + 1 + old.indexOf(leader));
+      for (const m of old) await stop(m);
+
+      const into = path.join(tmp, 'one');
+      await restoreFromS3({ s3: copy, instance: 'x', into });
+      const alone = ['--raft', '1', '--raft-port', String(base + 21), '--snapshot-entries', '0'];
+      let one = await up(into, base + 5, alone);
+      await leads(one);
+      await stop(one);
+      one = await up(into, base + 5, alone);
+      await leads(one);
+      await things(one).insertOne({ n: 5 });
+
+      for (const n of [2, 3]) {
+        const m = await up(path.join(tmp, `new${n}`), base + 5 + n,
+          ['--raft', String(n), '--raft-port', String(base + 20 + n), '--join', `127.0.0.1:${base + 21}`]);
+        await until(`member ${n} catches up`, async () =>
+          await things(m).countDocuments({}, { stale: true }).catch(() => 0) === 6);
+      }
+      expect(await things(one).countDocuments({})).toBe(6);
+    }, 90000);
+  });
 
   it('refuses a non-empty directory: restore never merges', async () => {
     const into = fs.mkdtempSync(path.join(os.tmpdir(), 'nisaba-restore-full-'));

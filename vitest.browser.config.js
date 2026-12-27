@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { playwright } from '@vitest/browser-playwright';
 
 // Config for test/*.browser.test.js (multi-tab OPFS coordinator tests --
 // see db-coordinator.js): these need a real browser (Worker,
@@ -13,7 +14,7 @@ export default defineConfig({
       enabled: true,
       headless: true,
       screenshotOnFailure: false,
-      provider: 'playwright',
+      provider: playwright(),
       instances: [{ browser: 'chromium' }]
     }
   }

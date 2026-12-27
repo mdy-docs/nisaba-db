@@ -8,6 +8,11 @@
 #   ./build/build-native.sh --no-san     build + run without sanitizers
 #   ./build/build-native.sh --fuzz [n]   run the structures' hostile-file
 #                                       fuzz harness instead
+#   ./build/build-native.sh --sim [n [first-seed]]
+#                                       run the Raft simulator over n seeds
+#   ./build/build-native.sh --sim-seed s replay one seed, with a trace
+#   ./build/build-native.sh --sim-strict [n | --sim-seed s]
+#                                       the same, with known bugs left live
 #   ./build/build-native.sh --wasi       cross-compile to wasm32-wasip1
 #                                       and run it
 #
@@ -51,14 +56,22 @@ SAN=1
 WASI=0
 FUZZ=0
 FUZZ_ITERS=20000
+SIM=0
+SIM_ARGS=()
 for arg in "$@"; do
+  if [ "$SIM" = 1 ]; then
+    case "$arg" in [0-9]*) SIM_ARGS+=("$arg"); continue ;; esac
+  fi
   case "$arg" in
+    --sim)        SIM=1 ;;
+    --sim-strict) SIM=1; SIM_ARGS=(--strict) ;;
+    --sim-seed)   SIM=1; SIM_ARGS+=(--seed) ;;
     --no-run) RUN=0 ;;
     --no-san) SAN=0 ;;
     --fuzz)   FUZZ=1 ;;
     --wasi)   WASI=1; SAN=0 ;;
     [0-9]*)   FUZZ_ITERS="$arg" ;;
-    *) echo "usage: $0 [--no-run] [--no-san] [--fuzz [iters]] [--wasi]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--no-run] [--no-san] [--fuzz [iters]] [--sim|--sim-strict [n [first-seed]] | --sim-seed s] [--wasi]" >&2; exit 2 ;;
   esac
 done
 
@@ -71,6 +84,9 @@ while IFS= read -r src; do SOURCES+=("$src"); done < <(all_sources native)
 if [ "$FUZZ" = 1 ]; then
   OUT="${TMPDIR:-/tmp}/nisaba-native-fuzz"
   SOURCES+=(third_party/binjson-structures/test/fuzz.c)
+elif [ "$SIM" = 1 ]; then
+  OUT="${TMPDIR:-/tmp}/nisaba-native-sim"
+  SOURCES+=(test/native/raft_sim.c)
 else
   # server/root.c is the instance's directory seam (db_instance.h's
   # dbi_root), and it is here rather than stubbed so the instance tests
@@ -151,7 +167,9 @@ if [ "$RUN" = 1 ]; then
     # where "${ARR[@]}" on an empty array is an unbound-variable error
     # under `set -u` -- the same reason build-wasm.sh reads its manifests
     # with a while-read loop instead of mapfile. "$@" is safe when empty.
-    if [ "$FUZZ" = 1 ]; then set -- "$FUZZ_ITERS" 1; else set --; fi
+    if [ "$FUZZ" = 1 ]; then set -- "$FUZZ_ITERS" 1
+    elif [ "$SIM" = 1 ]; then set -- ${SIM_ARGS+"${SIM_ARGS[@]}"}
+    else set --; fi
     RC=0
 
     # Node's WASI host: always, because every runner and every developer
@@ -180,6 +198,7 @@ if [ "$RUN" = 1 ]; then
     exit "$RC"
   fi
   if [ "$FUZZ" = 1 ]; then exec "$OUT" "$FUZZ_ITERS" 1; fi
+  if [ "$SIM" = 1 ]; then exec "$OUT" ${SIM_ARGS+"${SIM_ARGS[@]}"}; fi
   exec "$OUT"
 fi
 exit 0

@@ -453,6 +453,8 @@ static pending *pending_find(replica *r, uint64_t last) {
  */
 
 /* The `members` ARRAY inside the adopted set: the records themselves. */
+static int flush_out(replica *r);
+
 static const uint8_t *members_of(const replica *r, uint32_t *len) {
     uint32_t alen = 0;
     const uint8_t *adopted = rn_adopted(r->node, &alen);
@@ -649,6 +651,45 @@ static int adopt_config(replica *r, const uint8_t *payload, uint32_t len,
 }
 
 /*
+ * The set as of the snapshot the log starts at: what stands in for every
+ * CONFIG entry compacted away. A generation written before manifests
+ * recorded it has none, and then there is nothing to tell a member whose
+ * list went missing from one that never had another -- so it says so.
+ */
+static int adopt_from_snapshot(replica *r) {
+    dbuf latest = {0};
+    int has = 0;
+    int e = sst_latest(r->store, &latest, &has);
+    if (!e && has) {
+        const uint8_t *cfg, *ms, *v; size_t clen, mlen, vlen; int found = 0;
+        uint64_t boundary = 0;
+        if (!obj_get_field(latest.data, latest.len, (const uint8_t *)"lastIncludedIndex", 17,
+                           &v, &vlen, &found) && found) {
+            cur vc = { v, vlen, 0 };
+            (void)read_u64(&vc, &boundary);
+        }
+        found = 0;
+        if (!obj_get_field(latest.data, latest.len, (const uint8_t *)"config", 6,
+                           &cfg, &clen, &found) && found) {
+            found = 0;
+            if (obj_get_field(cfg, clen, (const uint8_t *)"members", 7, &ms, &mlen, &found))
+                found = 0;
+        }
+        if (found) {
+            e = rn_set_members(r->node, ms, (uint32_t)mlen);
+            if (!e) r->config_index = boundary;
+        } else {
+            fprintf(stderr, "nisaba: the snapshot at index %llu predates recorded membership;"
+                            " unless the log names the members, this node goes by its own"
+                            " --peer list\n", (unsigned long long)boundary);
+            fflush(stderr);
+        }
+    }
+    dbuf_free(&latest);
+    return e;
+}
+
+/*
  * The last CONFIG entry in the log, adopted over whatever argv said.
  *
  * THE LOG IS THE TRUTH AND ARGV IS A BOOTSTRAP. Once membership is
@@ -657,23 +698,30 @@ static int adopt_config(replica *r, const uint8_t *payload, uint32_t len,
  * --peer list at all, so its own log is the only place its cluster is
  * described.
  *
- * Every entry rather than the committed prefix, and the LAST one wins:
- * a config takes effect when it is appended, not when it commits (the
- * paper's rule, and src/raft.js's restart scan does exactly this). The
- * state machine's applied floor may already sit past a CONFIG entry it
- * never recorded, so the apply pump alone cannot be relied on to find
- * them.
+ * The newest one only if this member KNOWS it committed. Changes serialize,
+ * so every CONFIG but the last is proof that the one before it committed;
+ * the last is proof of nothing, and a member that adopted it anyway would
+ * keep it after a new leader had overwritten it. The pump adopts it when it
+ * commits, as it does on a member that never restarted. The state machine's
+ * floor counts as knowledge too: only committed entries are applied.
  */
 static int adopt_from_log(replica *r) {
+    int e = adopt_from_snapshot(r);
+    if (e) return e;
     uint64_t last = elog_last_index(r->log);
-    uint64_t found = 0;
+    uint64_t found = 0, newest = 0;
+    uint64_t sure = dbi_applied_floor(r->inst);
+    if (elog_commit_index(r->log) > sure) sure = elog_commit_index(r->log);
     for (uint64_t i = elog_base_index(r->log) + 1; i <= last; i++) {
         uint64_t term = 0;
         int type = 0;
         const uint8_t *p = NULL;
         size_t plen = 0;
         if (elog_get(r->log, i, &term, &type, &p, &plen) != BJ_OK) return BJ_ERR_STATE;
-        if (type == EL_CONFIG) found = i;
+        if (type != EL_CONFIG) continue;
+        if (newest) found = newest;
+        newest = i;
+        if (i <= sure) found = i;
     }
     if (!found) return BJ_OK;
 
@@ -681,7 +729,7 @@ static int adopt_from_log(replica *r) {
     int type = 0;
     const uint8_t *p = NULL;
     size_t plen = 0;
-    int e = elog_get(r->log, found, &term, &type, &p, &plen);
+    e = elog_get(r->log, found, &term, &type, &p, &plen);
     if (e) return e;
     /* The log owns that pointer only until the next operation on the
      * log, and adopting is not one -- but nothing downstream promises
@@ -861,34 +909,12 @@ static int compact_log_into(replica *r, uint64_t gen, uint64_t boundary,
                     BJ_NS_CREATE | BJ_NS_TRUNC, &io);
     dbuf_free(&name);
     if (e) return e;
-    elog *fresh = elog_create_at(&io, boundary, bterm);
-    if (!fresh) { if (io.close) io.close(io.ctx); return BJ_ERR_OOM; }
-
-    uint64_t hard_term = elog_current_term(r->log);
-    if (hard_term > 0) e = elog_set_hard_state(fresh, hard_term, elog_voted_for(r->log));
-
-    /* The suffix: everything the boundary does not cover. Entries commit
-     * and apply in index order, so what a pending write is waiting on is
-     * either at or below the boundary (settled, by definition of
-     * applied) or carried forward here, indexes unchanged. */
-    uint64_t last = elog_last_index(r->log);
-    for (uint64_t i = boundary + 1; !e && i <= last; i++) {
-        uint64_t term = 0;
-        int type = 0;
-        const uint8_t *p = NULL;
-        size_t plen = 0;
-        e = elog_get(r->log, i, &term, &type, &p, &plen);
-        if (!e) {
-            uint64_t at = 0;
-            e = elog_append(fresh, term, type, p, (uint32_t)plen, &at);
-        }
-    }
-    if (!e) {
-        uint64_t commit = elog_commit_index(r->log);
-        if (commit > last) commit = last;
-        if (commit > boundary) e = elog_set_commit_index(fresh, commit);
-    }
-    if (!e) e = elog_sync(fresh);
+    /* Entries commit and apply in index order, so what a pending write is
+     * waiting on is either at or below the boundary (settled, by definition
+     * of applied) or carried forward here, indexes unchanged. */
+    elog *fresh = NULL;
+    e = rn_rebase_log(r->log, &io, boundary, bterm, &fresh);
+    if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
     if (e) {
         elog_free(fresh);
         if (io.close) io.close(io.ctx);
@@ -1018,9 +1044,11 @@ static int snapshot_take(replica *r) {
     if (!e) e = bj_end_array(files);
     if (!e) e = bj_end_array(live);
 
-    /* config: { live: [...] } -- the map from roles back to the names
-     * the database opens, which is what an adoption (here or on a peer
-     * that was sent this generation) restores by. */
+    /* config: { live: [...], members: [...] } -- the map from roles back to
+     * the names the database opens, which is what an adoption (here or on a
+     * peer that was sent this generation) restores by; and who the members
+     * are, because the CONFIG entry that said so is about to be compacted
+     * away and a restart has nowhere else to read it. */
     dbuf manifest = {0};
     if (!e) {
         size_t flen = 0, llen = 0;
@@ -1031,6 +1059,10 @@ static int snapshot_take(replica *r) {
         if (!e) e = bj_begin_object(cfg);
         if (!e) e = bj_put_key(cfg, (const uint8_t *)"live", 4);
         if (!e) e = bj_put_raw(cfg, ld, (uint32_t)llen);
+        uint32_t mlen = 0;
+        const uint8_t *ms = members_of(r, &mlen);
+        if (!e && ms) e = bj_put_key(cfg, (const uint8_t *)"members", 7);
+        if (!e && ms) e = bj_put_raw(cfg, ms, mlen);
         if (!e) e = bj_end_object(cfg);
         if (!e) {
             size_t clen = 0;
@@ -1056,6 +1088,7 @@ static int snapshot_take(replica *r) {
             e = io.write(io.ctx, 0, manifest.data, (uint32_t)manifest.len);
             if (!e && io.sync) e = io.sync(io.ctx);
             if (io.close) io.close(io.ctx);
+            if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
         }
     }
     dbuf_free(&mname);
@@ -1175,8 +1208,7 @@ static int open_best_log(replica *r) {
     e = r->ns->open(r->ns->ctx, REPLICA_WAL, (uint32_t)strlen(REPLICA_WAL),
                     BJ_NS_CREATE, &r->log_io);
     if (e) return e;
-    r->log = (r->log_io.size(r->log_io.ctx) > 0) ? elog_open(&r->log_io)
-                                                 : elog_create(&r->log_io);
+    r->log = rn_first_log(&r->log_io);
     if (!r->log) {
         if (r->log_io.close) r->log_io.close(r->log_io.ctx);
         return BJ_ERR_STATE;
@@ -1262,10 +1294,8 @@ static int restore_live_files(replica *r, const dbuf *latest) {
  * is safe in both cases -- the generation is the state at its boundary,
  * and any live progress past it is replayed from the log's suffix by
  * the ordinary recovery the apply pump runs (replay from the applied
- * floor is exact; db_wal.h's contract). A log whose entries end BELOW
- * the boundary describes a state the snapshot has superseded whole, so
- * it is replaced by a fresh one based there, exactly as an adoption
- * would have.
+ * floor is exact; db_wal.h's contract). The log is then moved to the
+ * boundary exactly as the adoption would have (rn_rebase_log).
  */
 static int restore_if_unusable(replica *r) {
     if (!sst_has_latest(r->store)) return BJ_OK;
@@ -1412,31 +1442,21 @@ static int restore_if_unusable(replica *r) {
     dbuf_free(&latest);
     if (e) return e;
 
-    if (elog_last_index(r->log) < boundary) {
-        /* The log ends below the boundary: nothing in it survives the
-         * snapshot. A fresh one, based there, carrying the hard state. */
-        uint64_t gen = sst_latest_gen(r->store);
+    if (unfinished) {
+        /* And finish it: the log this generation is paired with, carrying
+         * whatever of the old one the snapshot agrees with. Leaving the old
+         * log in use would leave startup_sweep to delete it, since the one
+         * name that keeps is this generation's. */
         dbuf name = {0};
-        e = sst_log_name(r->store, gen, &name);
+        e = sst_log_name(r->store, sst_latest_gen(r->store), &name);
         bj_io io;
         if (!e) e = r->ns->open(r->ns->ctx, (const char *)name.data,
                                 (uint32_t)name.len, BJ_NS_CREATE | BJ_NS_TRUNC, &io);
         dbuf_free(&name);
         if (e) return e;
-        elog *fresh = elog_create_at(&io, boundary, bterm);
-        if (!fresh) { if (io.close) io.close(io.ctx); return BJ_ERR_OOM; }
-        /* The old log's hard state can sit BELOW the boundary's term --
-         * this member crashed before it ever appended an entry of the
-         * term that produced the snapshot -- and a log based at term T
-         * refuses a hard state under T. The manifest is newer knowledge:
-         * raise the term to it, and drop the vote, which belonged to the
-         * old term (raising can never double a vote; keeping the old
-         * term could refuse the log its own base). */
-        uint64_t hard_term = elog_current_term(r->log);
-        uint64_t voted = elog_voted_for(r->log);
-        if (hard_term < bterm) { hard_term = bterm; voted = 0; }
-        if (hard_term > 0) e = elog_set_hard_state(fresh, hard_term, voted);
-        if (!e) e = elog_sync(fresh);
+        elog *fresh = NULL;
+        e = rn_rebase_log(r->log, &io, boundary, bterm, &fresh);
+        if (!e && r->ns->sync) e = r->ns->sync(r->ns->ctx);
         if (e) {
             elog_free(fresh);
             if (io.close) io.close(io.ctx);
@@ -2063,6 +2083,7 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     r->submitted = r->applied;
     rn_seed_commit(r->node, r->applied > elog_commit_index(r->log)
                                 ? r->applied : elog_commit_index(r->log));
+    rn_applied(r->node, r->applied);
 
     /*
      * Running, on THIS clock. Starting the node at zero and then ticking
@@ -2089,7 +2110,9 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     if (rn_quorum(r->node) == 1) {
         e = rn_campaign(r->node, rnd01(r));
         if (!e) e = rn_tick(r->node, (int64_t)now, rnd01(r));
-        rn_out_clear(r->node);
+        /* Sent, not cleared: one voter can still have learners, and a
+         * request dropped here is one the node waits on for ever. */
+        if (!e) e = flush_out(r);
         rn_effects_clear(r->node);
         if (e) { replica_close(r); return e; }
     }
@@ -4329,6 +4352,22 @@ int replica_tick(replica *r, uint64_t now) {
             /* The barrier lost and its refusal is the final answer;
              * there is nothing left to perform. */
             p->wait_floor = 0;
+            p->answered = 1;
+            read_maybe_done(p);
+            continue;
+        }
+        if (!replica_is_leader(r) || r->lin_floor != p->wait_floor) {
+            /* Deposed while it waited. A barrier still held was lost with
+             * the leadership, and the sweep below refuses it; one already
+             * proved vouched for the leader this member no longer is. Read
+             * now, it could show a write the new leader has yet to apply,
+             * and the next read there would go backwards. */
+            if (p->barrier) continue;
+            p->answer.len = 0;
+            e = refuse(r, DC_ERR_NOT_CURRENT, &p->answer);
+            if (e) return e;
+            p->wait_floor = 0;
+            p->stale = 1;
             p->answered = 1;
             read_maybe_done(p);
             continue;

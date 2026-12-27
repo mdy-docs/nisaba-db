@@ -230,8 +230,9 @@ class WalDb {
 
   /** `boundaryIndex` defaults to the log tail (single-node: quiesced
    * means everything is applied). ReplicatedDb passes its lastApplied —
-   * an uncommitted suffix must never be baked into a snapshot. */
-  async _snapshotLocked(boundaryIndex = null) {
+   * an uncommitted suffix must never be baked into a snapshot -- and its
+   * member records, which the compaction may be about to drop from the log. */
+  async _snapshotLocked(boundaryIndex = null, members = null) {
     const log = this._log;
     const lastIncludedIndex = boundaryIndex ?? log.lastIndex;
     const lastIncludedTerm = log.termAt(lastIncludedIndex);
@@ -262,7 +263,7 @@ class WalDb {
           } else await add(ix.file, ix.rt);
         }
       }
-      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: { live } });
+      await tx.commit({ lastIncludedIndex, lastIncludedTerm, config: members ? { live, members } : { live } });
     } catch (err) {
       await tx.abort();
       throw err;

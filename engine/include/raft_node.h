@@ -130,6 +130,31 @@ void rn_set_log(raft_node *n, elog *log);
  */
 void rn_swap_log(raft_node *n, elog *fresh, const bj_io *io, elog **old);
 
+/*
+ * Write into `dst` (empty) the log that follows a snapshot at `base`, and
+ * open it as `*fresh`. The ONE way a log is replaced: by a compaction, an
+ * install, or a boot that finishes either.
+ *
+ * Where `from` holds the boundary entry, everything above it is carried:
+ * those entries may have been acknowledged, whatever the snapshot says.
+ * Where it does not, or holds one of another term, nothing above can have
+ * been, and the log starts empty. The term and the vote are carried always.
+ *
+ * It is one commit, synced, so a crash part-way leaves a file that does not
+ * OPEN rather than one that opens without its entries or its vote. The
+ * caller deletes the predecessor only after this returns.
+ */
+int rn_rebase_log(elog *from, const bj_io *dst, uint64_t base, uint64_t base_term,
+                  elog **fresh);
+
+/*
+ * A member's first log: created if `io` is empty, opened if it is not.
+ * Power lost during that creation leaves a file that does not open and
+ * that nothing was ever promised from; it is begun again. Anything longer
+ * than a new log is damage, and NULL.
+ */
+elog *rn_first_log(const bj_io *io);
+
 /* ---- serving a snapshot -------------------------------------------------
  *
  * A peer whose next index the log no longer holds cannot be caught up by

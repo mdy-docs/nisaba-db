@@ -11,8 +11,6 @@
 #   ./build/build-native.sh --sim [n [first-seed]]
 #                                       run the Raft simulator over n seeds
 #   ./build/build-native.sh --sim-seed s replay one seed, with a trace
-#   ./build/build-native.sh --sim-strict [n | --sim-seed s]
-#                                       the same, with known bugs left live
 #   ./build/build-native.sh --wasi       cross-compile to wasm32-wasip1
 #                                       and run it
 #
@@ -64,14 +62,13 @@ for arg in "$@"; do
   fi
   case "$arg" in
     --sim)        SIM=1 ;;
-    --sim-strict) SIM=1; SIM_ARGS=(--strict) ;;
     --sim-seed)   SIM=1; SIM_ARGS+=(--seed) ;;
     --no-run) RUN=0 ;;
     --no-san) SAN=0 ;;
     --fuzz)   FUZZ=1 ;;
     --wasi)   WASI=1; SAN=0 ;;
     [0-9]*)   FUZZ_ITERS="$arg" ;;
-    *) echo "usage: $0 [--no-run] [--no-san] [--fuzz [iters]] [--sim|--sim-strict [n [first-seed]] | --sim-seed s] [--wasi]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--no-run] [--no-san] [--fuzz [iters]] [--sim [n [first-seed]] | --sim-seed s] [--wasi]" >&2; exit 2 ;;
   esac
 done
 

@@ -70,10 +70,14 @@ int group_store(bj_ns *ns, uint64_t group) {
     return e;
 }
 
-int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len) {
+/* { at?, members }: what both files below hold. */
+static int set_store(bj_ns *ns, const char *name, uint64_t at,
+                     const uint8_t *members, uint32_t len) {
     bj_builder *b = bj_builder_new();
     if (!b) return BJ_ERR_OOM;
     int e = bj_begin_object(b);
+    if (!e && at) e = bj_put_key(b, (const uint8_t *)"at", 2);
+    if (!e && at) e = bj_put_int(b, (int64_t)at);
     if (!e) e = bj_put_key(b, (const uint8_t *)"members", 7);
     if (!e) e = bj_put_raw(b, members, len);
     if (!e) e = bj_end_object(b);
@@ -81,7 +85,7 @@ int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len) {
     const uint8_t *p = e ? NULL : bj_builder_data(b, &n);
     if (!e && !p) e = BJ_ERR_STATE;
     bj_io io;
-    if (!e) e = ns->open(ns->ctx, JOINED_FILE, (uint32_t)strlen(JOINED_FILE),
+    if (!e) e = ns->open(ns->ctx, name, (uint32_t)strlen(name),
                          BJ_NS_CREATE | BJ_NS_TRUNC, &io);
     if (!e) {
         e = io.write(io.ctx, 0, p, (uint32_t)n);
@@ -93,9 +97,9 @@ int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len) {
     return e;
 }
 
-int joined_load(bj_ns *ns, dbuf *out) {
+static int set_load(bj_ns *ns, const char *name, uint64_t *at, dbuf *out) {
     bj_io io;
-    if (ns->open(ns->ctx, JOINED_FILE, (uint32_t)strlen(JOINED_FILE), 0, &io)) return BJ_OK;
+    if (ns->open(ns->ctx, name, (uint32_t)strlen(name), 0, &io)) return BJ_OK;
     const uint64_t size = io.size(io.ctx);
     int e = size && size < (1u << 20) ? BJ_OK : BJ_ERR_STATE;
     uint8_t *bytes = e ? NULL : (uint8_t *)malloc((size_t)size);
@@ -103,9 +107,35 @@ int joined_load(bj_ns *ns, dbuf *out) {
     if (!e && io.read(io.ctx, 0, bytes, (uint32_t)size) != (int64_t)size) e = BJ_ERR_STATE;
     if (io.close) io.close(io.ctx);
     const uint8_t *v; size_t vlen; int found = 0;
+    if (!e && at) {
+        double d = 0;
+        if (obj_get_field(bytes, (size_t)size, (const uint8_t *)"at", 2, &v, &vlen, &found) ||
+            !found) e = BJ_ERR_STATE;
+        cur c = { v, vlen, 0 };
+        if (!e && (read_number(&c, &d) || d < 1)) e = BJ_ERR_STATE;
+        if (!e) *at = (uint64_t)d;
+        found = 0;
+    }
     if (!e && (obj_get_field(bytes, (size_t)size, (const uint8_t *)"members", 7,
                              &v, &vlen, &found) || !found)) e = BJ_ERR_STATE;
     if (!e) e = dbuf_put(out, v, vlen);
     free(bytes);
     return e;
+}
+
+int joined_store(bj_ns *ns, const uint8_t *members, uint32_t len) {
+    return set_store(ns, JOINED_FILE, 0, members, len);
+}
+
+int joined_load(bj_ns *ns, dbuf *out) {
+    return set_load(ns, JOINED_FILE, NULL, out);
+}
+
+int founded_store(bj_ns *ns, uint64_t at, const uint8_t *members, uint32_t len) {
+    return at ? set_store(ns, FOUNDED_FILE, at, members, len) : BJ_ERR_STATE;
+}
+
+int founded_load(bj_ns *ns, uint64_t *at, dbuf *members) {
+    *at = 0;
+    return set_load(ns, FOUNDED_FILE, at, members);
 }

@@ -61,7 +61,8 @@
  * manifest commits at the applied boundary, and the log is compacted
  * into the store's paired log file, based at that boundary and carrying
  * the suffix and hard state forward. Each member does this for itself,
- * as Raft members do; nothing about it is replicated.
+ * as Raft members do; nothing about it is replicated. The copying goes on
+ * behind the writes that follow the boundary (snapcopy.h).
  *
  * That one act is what arms everything downstream: the node serves
  * installs to peers below the new base (it always could, given a store

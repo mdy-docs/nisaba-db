@@ -1263,9 +1263,16 @@ is the whole design:
   staged build capped the largest entry — and is free when the writer is
   idle. Pauses nest (a teardown inside the event drain is two holders of
   one park).
-- **`snapshot_take` and an install drain fully first**: boundary equals
-  files, or replay after a restore would double-count; and an instance is
-  never closed with an apply in flight against it.
+- **Beginning a snapshot and adopting an install drain fully first**:
+  boundary equals files, or replay after a restore would double-count; and
+  an instance is never closed with an apply in flight against it. Beginning
+  one is all that waits: the copying is a thread's (`server/snapcopy.h`; a
+  megabyte a tick on wasm), of each file up to its length at the boundary,
+  which nothing written since can touch. 50 MB used to hold the loop for
+  350–510 ms, longer than an election timeout, and holds it for 5–10 now.
+  The manifest and the log's compaction follow when the copy is down, so the
+  log keeps what was applied meanwhile. An install that arrives first
+  overtakes it.
 
 **The read floor moved from the commit index to the read's own arrival**,
 and that is the latency story. Linearizability requires a read to reflect

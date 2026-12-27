@@ -270,13 +270,11 @@ export class RaftNode {
     if (!boot.has(id)) boot.set(id, { id });
     /** Log index of the CONFIG entry currently in force (0 = the static
      * bootstrap peers). Guards the apply pump against REGRESSING
-     * membership: the restart scan adopts the latest-in-log config —
-     * possibly uncommitted, deliberately — while lastApplied resumes
-     * from the state machine's floor, so the pump may re-encounter
-     * OLDER committed CONFIG entries on its way up. Without this index
-     * it would re-adopt them over the newer set, which un-heals exactly
-     * the stuck-survivor case the scan exists for (a two-voter group
-     * whose leader committed its own removal and stepped down). */
+     * membership: the restart scan adopts the newest config known to
+     * have committed, while lastApplied resumes from the state machine's
+     * floor, so the pump may re-encounter OLDER CONFIG entries on its
+     * way up. Without this index it would re-adopt them over the newer
+     * set. */
     this._configIndex = 0;
     this._setMembers([...boot.values()]);
 
@@ -482,6 +480,10 @@ export class RaftNode {
       }
       scan = batch[batch.length - 1].index + 1;
     }
+    // Unless there is nothing older to go by: a member that joined is
+    // started again knowing only itself, and falling back on that would
+    // make it a cluster of one.
+    if (!found && this._configIndex === 0 && this.members.length === 1) found = newest;
     if (found) {
       this._setMembers(found.members);
       this._configIndex = found.index;

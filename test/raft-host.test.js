@@ -297,7 +297,7 @@ describe('raft: member records, address sync, join/leave (sim)', () => {
 });
 
 describe('raft: learners (non-voting members)', () => {
-  it('a joiner starts as a learner: no quorum weight, no campaigning, no votes — then auto-promotes when caught up', async () => {
+  it('a joiner starts as a learner: no quorum weight, no campaigning — then auto-promotes when caught up', async () => {
     const sim = new Sim(91);
     const net = new MemoryNetwork(sim);
     const { makeCluster, bootNode, makeDisk, leaders: rawLeaders } = await import('./raft-harness.js');
@@ -342,8 +342,10 @@ describe('raft: learners (non-voting members)', () => {
     const vote = await rpc(learner, {
       kind: 'requestVote', term: 99, candidateId: 1, lastLogIndex: 100, lastLogTerm: 9, preVote: false
     });
-    expect(vote.voteGranted).toBe(false);
-    // ...and never campaigns, no matter how long it waits.
+    // It answers: a candidate that asks counts it as a voter, by a list that
+    // may be newer than this one. Nobody whose list has it as a learner asks.
+    expect(vote.voteGranted).toBe(true);
+    // But it never campaigns, no matter how long it waits.
     const termBefore = learner.term;
     for (let i = 0; i < 100; i++) learner.tick(sim.time + i * 1000);
     expect(learner.term).toBe(termBefore);

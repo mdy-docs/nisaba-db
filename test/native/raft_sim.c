@@ -58,6 +58,7 @@
 #define MAX_NODES 9
 #define WAL_NAME  "wal.bj"
 #define LIVE_NAME "live.bj"
+#define JOINED_NAME "joined.bj"
 #define AUX_NAME  "aux.bj"      /* always empty: a file with no chunks */
 
 /* ---- randomness --------------------------------------------------------- */
@@ -1096,7 +1097,20 @@ static void boot(world *w, node *nd) {
         rn_set_snapstore(nd->n, nd->store);
         rn_set_chunk_bytes(nd->n, w->p.chunk);
         rn_set_limits(nd->n, w->p.batch);
-        e = rn_set_members(nd->n, nd->boot.data, (uint32_t)nd->boot.len);
+        /* A founder's argv names its peers every time. One that joined is
+         * started again with nothing but its own id, and has the set its
+         * join answered with on its disk -- unless it never got as far as
+         * an entry, when its operator joins it again. */
+        sfile *f = disk_find(&nd->disk, JOINED_NAME, sizeof JOINED_NAME - 1);
+        if (nd->id > w->p.founders && elog_last_index(nd->lent)) {
+            e = f ? rn_set_members(nd->n, f->seen.data, (uint32_t)f->seen.len) : BJ_ERR_STATE;
+        } else {
+            dbuf name = {0};
+            put(&name, JOINED_NAME, sizeof JOINED_NAME - 1);
+            if (nd->id > w->p.founders) e = write_whole(nd, &name, nd->boot.data, (uint32_t)nd->boot.len);
+            dbuf_free(&name);
+            if (!e) e = rn_set_members(nd->n, nd->boot.data, (uint32_t)nd->boot.len);
+        }
     }
     nd->config_index = 0;
     /* adopt_from_log: the last CONFIG in the log outranks argv. */
@@ -1128,6 +1142,9 @@ static void boot(world *w, node *nd) {
             newest = i;
             if (i <= sure) found = i;
         }
+        uint64_t ms, vs;
+        if (!e && !found && newest && !nd->config_index && !adopted_set(nd, &ms, &vs, 0, NULL) &&
+            bits(ms) == 1) found = newest;
         if (!e && found) {
             dbuf held = {0};
             e = elog_get(nd->lent, found, &term, &type, &p, &n);

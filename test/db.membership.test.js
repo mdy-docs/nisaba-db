@@ -14,7 +14,7 @@ import path from 'node:path';
 import { connectServer } from '../src/db-server-client.js';
 import { portAllocator } from './helpers/ports.js';
 
-const NATIVE = path.resolve('build/lib/nisaba-server');
+const NATIVE = path.resolve(process.env.NISABA_SERVER_BIN || 'build/lib/nisaba-server');
 const nextPort = portAllocator('db.membership');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -53,7 +53,13 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a restarted member', () 
     procs.set(id, p);
     return p;
   };
-  const serving = (id) => until(`member ${id} serves`, () => procs.get(id).log.includes('serving'));
+  const serving = async (id) => {
+    try {
+      await until(`member ${id} serves`, () => procs.get(id).log.includes('serving'));
+    } catch (e) {
+      throw new Error(`${e.message}; it said: ${procs.get(id).log}`);
+    }
+  };
   const stop = async (id) => {
     const p = procs.get(id);
     const gone = new Promise((r) => { p.once('exit', r); });
@@ -106,8 +112,45 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a restarted member', () 
     // Two of three are a cluster again, and it is the same one.
     start(2, 8); await serving(2);
     const took = await insertAny([1, 2], 1, 'pair');
-    const held = await on(took, (c) => c.db('t').collection('c').find({ tag: 'before' }).toArray());
+    // A read has to find a quorum too, and on a busy machine may be told to
+    // come back.
+    let held = [];
+    await until('a leader reads them back', async () => {
+      for (const id of [took, 1, 2]) {
+        try {
+          held = await on(id, (c) => c.db('t').collection('c').find({ tag: 'before' }).toArray());
+          return true;
+        } catch { /* not this one, or not yet */ }
+      }
+      return false;
+    });
     expect(new Set(held.map((d) => d.i)).size).toBe(40);
+  }, 60000);
+
+  it('is not a cluster of one because it was still catching up', async () => {
+    start(1, 0); await serving(1);
+    await insertAny([1], 100, 'theirs');
+    const two = start(2, 0, true);
+    await new Promise((resolve) => {
+      const watch = () => {
+        if (!two.log.includes('serving')) return;
+        two.stderr.off('data', watch);
+        two.once('exit', resolve);          // or the next one finds its port taken
+        two.kill('SIGKILL');
+      };
+      two.stderr.on('data', watch);
+    });
+    // Its log may not hold the entry that names it yet, and there is nobody
+    // to ask. It used to elect itself and acknowledge this.
+    procs.get(1).kill('SIGSTOP');
+    start(2, 0); await serving(2);
+    await sleep(1000);
+    await expect(insert(2, 1, 'alone')).rejects.toThrow();
+    procs.get(1).kill('SIGCONT');
+    await until('it catches up as the member it is', async () => {
+      const [a, b] = await Promise.all([ping(1), ping(2)]);
+      return b.applied > 0 && b.applied === a.applied;
+    });
   }, 60000);
 
   it('speaks to its learner when it is the only voter', async () => {

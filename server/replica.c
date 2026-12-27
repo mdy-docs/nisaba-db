@@ -704,6 +704,11 @@ static int adopt_from_snapshot(replica *r) {
  * keep it after a new leader had overwritten it. The pump adopts it when it
  * commits, as it does on a member that never restarted. The state machine's
  * floor counts as knowledge too: only committed entries are applied.
+ *
+ * Unless there is nothing older to go by. A member that joined is started
+ * again with no --peer, so its bootstrap set is itself, and falling back on
+ * that would make it a cluster of one. The newest entry it has, committed
+ * or not, is a better account of its cluster than that.
  */
 static int adopt_from_log(replica *r) {
     int e = adopt_from_snapshot(r);
@@ -722,6 +727,12 @@ static int adopt_from_log(replica *r) {
         if (newest) found = newest;
         newest = i;
         if (i <= sure) found = i;
+    }
+    if (!found && newest && !r->config_index) {
+        uint32_t mlen = 0, count = 0;
+        const uint8_t *ms = members_of(r, &mlen);
+        cur c = { ms, mlen, 0 };
+        if (ms && !array_begin(&c, &count) && count == 1) found = newest;
     }
     if (!found) return BJ_OK;
 
@@ -1939,8 +1950,8 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
     }
 
     /*
-     * The group to BOOTSTRAP with: the set a join came back with when
-     * there is one, and otherwise the process's own argv. Without either
+     * The group to BOOTSTRAP with: the set a join came back with, on this
+     * boot or an earlier one, and otherwise the process's own argv. Without either
      * that is one member -- it elects itself, commits by counting only
      * itself, and every message it would send has nobody to send it to.
      *
@@ -1949,8 +1960,26 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
      * That is the cost of bootstrapping by argv, and the reason it stops
      * mattering the moment the log has a CONFIG entry of its own.
      */
+    dbuf joined = {0};
     if (members && members_len) {
+        e = joined_store(ns, members, members_len);
+    } else if (!px || !peers_count(px)) {
+        e = joined_load(ns, &joined);
+        if (e == BJ_ERR_STATE) {
+            /* Not a guess worth making: what is left is a member that would
+             * take itself for the whole cluster. */
+            fprintf(stderr, "nisaba: refusing to start: this node joined a cluster, and the"
+                            " record of which (%s) cannot be read. Join it again.\n", JOINED_FILE);
+            fflush(stderr);
+            e = REPLICA_REFUSED;
+        }
+    }
+    if (e) {
+        /* reported below */
+    } else if (members && members_len) {
         e = rn_set_members(r->node, members, members_len);
+    } else if (joined.len) {
+        e = rn_set_members(r->node, joined.data, (uint32_t)joined.len);
     } else {
         bj_builder *b = bj_builder_new();
         if (!b) { replica_close(r); return BJ_ERR_OOM; }
@@ -1967,6 +1996,7 @@ int replica_open(bj_ns *ns, dbi *inst, uint64_t self_id, peers *px,
         }
         bj_builder_free(b);
     }
+    dbuf_free(&joined);
     if (e) { replica_close(r); return e; }
 
     /*

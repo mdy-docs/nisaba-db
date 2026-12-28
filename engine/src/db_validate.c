@@ -168,6 +168,10 @@ const char *dc_strerror(int code) {
         case DC_ERR_WRITE_LOST:
             return "Leadership moved before this write was applied, and no "
                    "replica holds it; it is safe to retry";
+        case DC_ERR_WRITE_UNKNOWN:
+            return "Leadership moved while this write was in flight, and some "
+                   "or all of it may have been applied; read back before "
+                   "sending it again";
         case DC_ERR_NOT_CURRENT:
             return "This member leads but could not prove it still does, so it "
                    "cannot show its data is current; a quorum has gone quiet -- "

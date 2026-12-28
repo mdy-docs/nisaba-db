@@ -511,17 +511,16 @@ typedef enum {
     RN_EFFECT_INSTALLED     = 7, /* an install committed; arg = boundary */
     /*
      * A proposal this node owes an answer for has finished: arg is its
-     * index, flag is 1 if the entry there is STILL THE ONE THAT WAS
-     * PROPOSED and 0 if a new leader overwrote it.
+     * index, flag is one of rn_settled below.
      *
      * The flag is the whole point and the reason this is not the host's
      * arithmetic. An index being applied does not mean YOUR entry was
      * applied there: a conflicting entry at the same index can replace
      * an uncommitted one before it commits, and the proposer has to be
      * told its write did not happen. Reported leniently, that is a lost
-     * write reported as a success -- so the rule (elog_term_at(index) ==
-     * the term it was proposed at) lives here, once, rather than in
-     * every host.
+     * write reported as a success; reported hastily, it is a write that
+     * happens after its client was told to send it again. So the rule
+     * lives here, once, rather than in every host.
      */
     RN_EFFECT_SETTLED       = 8, /* a proposal finished; arg = index     */
     /*
@@ -536,6 +535,13 @@ typedef enum {
      */
     RN_EFFECT_TRANSFER      = 9  /* a transfer ended; arg = target      */
 } rn_effect_kind;
+
+/* What became of a proposal. */
+typedef enum {
+    RN_SETTLED_LOST    = 0,  /* it did not happen, and never will        */
+    RN_SETTLED_KEPT    = 1,  /* committed and applied: it is the entry   */
+    RN_SETTLED_UNKNOWN = 2   /* this node cannot say, and will not learn */
+} rn_settled;
 
 uint32_t rn_effect_count(const raft_node *n);
 int      rn_effect_kind_at(const raft_node *n, uint32_t i);
@@ -690,11 +696,18 @@ uint32_t rn_reads_outstanding(const raft_node *n);
  *     rn_applied(n, index)         after each entry the pump applies
  *     ... RN_EFFECT_SETTLED per proposal it finished ...
  *
- * EVERY REGISTERED WAIT TERMINATES. Step-down and stop settle everything
- * outstanding as overwritten, because a node that is no longer the
- * leader cannot promise anything about entries it has not applied. A
- * client left holding a request forever is the failure this exists to
- * prevent, not to relocate.
+ * STEPPING DOWN SETTLES NOTHING. Another member may hold the entry, and
+ * the next leader may commit it. The wait goes on, and the entries that
+ * leader commits say which: usually its first, a round trip after it wins.
+ *
+ * EVERY REGISTERED WAIT STILL TERMINATES. A node that has stopped leading
+ * gives up after a few election timeouts; so does one that is stopped, or
+ * whose log an install replaces. Those are RN_SETTLED_UNKNOWN, never LOST.
+ *
+ * DRAIN BEFORE PROPOSING. A node elected again may give out an index it
+ * gave out before, on a log it has since lost. It settles the old one as it
+ * takes over, so a host that reads the effects of a tick or a message
+ * before its next proposal never has two answers owed under one index.
  */
 void rn_applied(raft_node *n, uint64_t index);
 

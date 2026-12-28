@@ -25,6 +25,7 @@
  *   - a new leader holds every entry committed in an earlier term;
  *   - an index, once committed, never holds anything else, anywhere;
  *   - an acknowledged write is the one committed at its index;
+ *   - a write reported lost is never committed, before or after;
  *   - a confirmed read reflects every write acknowledged before it began;
  *   - a member's state is what the committed log says it should be, also
  *     after a crash, a restore or an install;
@@ -430,7 +431,7 @@ typedef struct {               /* what a seed turns on                       */
 
 typedef struct {
     uint64_t events, elections, crashes, torn, installs, snapshots, restores, configs, shared,
-             promotions, acked, reads, truncations, transfers, messages, commits;
+             promotions, acked, lost, unknown, reads, truncations, transfers, messages, commits;
 } tally;
 
 typedef struct {
@@ -447,6 +448,7 @@ typedef struct {
     uint64_t *lead; size_t clead;           /* term -> the member that led it */
     uint64_t acked_max;             /* highest index anybody was told about  */
     uint64_t next_id, last_id_acked, probe_id;
+    uint8_t *fate; size_t cfate;    /* write id -> what became of it        */
     uint64_t members_mask, voters_mask;     /* of the newest committed set   */
     int      joining;               /* the id an admin is trying to add      */
     uint64_t digest;                /* of everything that happened           */
@@ -590,6 +592,24 @@ static uint64_t payload_id(int type, const uint8_t *p, size_t n) {
 }
 
 /* `nd` says index `i` is committed. The first to say so defines it. */
+enum { FATE_COMMITTED = 1, FATE_LOST = 2 };
+
+/* A write is one or the other. A client told "lost" sends it again. */
+static void fate(world *w, node *nd, uint64_t id, uint8_t what) {
+    if (id >= w->cfate) {
+        size_t cap = w->cfate ? w->cfate : 256;
+        while (cap <= id) cap *= 2;
+        uint8_t *nf = (uint8_t *)realloc(w->fate, cap);
+        if (!nf) die_oom();
+        memset(nf + w->cfate, 0, cap - w->cfate);
+        w->fate = nf;
+        w->cfate = cap;
+    }
+    w->fate[id] |= what;
+    if (w->fate[id] == (FATE_COMMITTED | FATE_LOST))
+        broken(w, "write %" PRIu64 " was reported lost and is committed (member %d)", id, nd->id);
+}
+
 static void check_committed(world *w, node *nd, uint64_t i) {
     uint64_t term; int type; const uint8_t *p; size_t n;
     if (elog_get(rn_log(nd->n), i, &term, &type, &p, &n)) {
@@ -623,6 +643,7 @@ static void check_committed(world *w, node *nd, uint64_t i) {
     if (type == EL_NORMAL) f.chain = mix(f.chain + 1, &h, sizeof h);
     w->log[w->nlog++] = f;
     w->t.commits++;
+    if (type == EL_NORMAL) fate(w, nd, f.id, FATE_COMMITTED);
     if (type == EL_CONFIG) {
         size_t mn;
         const uint8_t *ms = field(p, n, "members", &mn);
@@ -1024,12 +1045,17 @@ static void host_note_role(node *nd) {
     nd->led = lead;
 }
 
-static void host_settled(world *w, node *nd, uint64_t index, int ok) {
+static void host_settled(world *w, node *nd, uint64_t index, int how) {
     for (size_t i = 0; i < nd->nowes; i++) {
         if (nd->owes[i].index != index) continue;
         owed o = nd->owes[i];
         nd->owes[i] = nd->owes[--nd->nowes];
-        if (!ok) return;      /* "we cannot say", not "it did not happen" */
+        if (how == RN_SETTLED_UNKNOWN) { w->t.unknown++; return; }
+        if (how == RN_SETTLED_LOST) {
+            w->t.lost++;
+            fate(w, nd, o.id, FATE_LOST);
+            return;
+        }
         if (index >= w->nlog || w->log[index].id != o.id) {
             broken(w, "member %d acknowledged write %" PRIu64 " at index %" PRIu64
                    ", which does not hold it", nd->id, o.id, index);
@@ -1537,6 +1563,12 @@ static node *any_leader(world *w) {
 }
 
 static uint64_t client_write(world *w, node *nd) {
+    /* A socket is served after the tick that read the peers has drained the
+     * node, never between the two (raft_node.h, "completions"). */
+    if (rn_effect_count(nd->n)) {
+        host_pass(w, nd);
+        if (!nd->up || rn_role(nd->n) != RAFT_LEADER) return 0;
+    }
     uint8_t body[4][256];
     const uint8_t *ps[4];
     uint32_t lens[4], count = (uint32_t)rng_in(&w->r, 1, 4), got = 0;
@@ -1851,6 +1883,7 @@ static void run_seed(uint64_t seed, int trace, world *w) {
     free(w->heap);
     free(w->log);
     free(w->lead);
+    free(w->fate);
 }
 
 /* ---- main --------------------------------------------------------------- */
@@ -1890,8 +1923,9 @@ int main(int argc, char **argv) {
     printf("%" PRIu64 " seeds from %" PRIu64 ": %" PRIu64 " events, %" PRIu64 " messages, %" PRIu64
            " elections, %" PRIu64 " crashes (%" PRIu64 " mid-write)\n", count, first, sum.events,
            sum.messages, sum.elections, sum.crashes, sum.torn);
-    printf("  %" PRIu64 " commits, %" PRIu64 " writes acknowledged, %" PRIu64 " reads proved, %" PRIu64
-           " logs truncated\n", sum.commits, sum.acked, sum.reads, sum.truncations);
+    printf("  %" PRIu64 " commits, %" PRIu64 " writes acknowledged, %" PRIu64 " lost, %" PRIu64
+           " unknown, %" PRIu64 " reads proved, %" PRIu64 " logs truncated\n", sum.commits,
+           sum.acked, sum.lost, sum.unknown, sum.reads, sum.truncations);
     printf("  %" PRIu64 " snapshots, %" PRIu64 " installs adopted, %" PRIu64 " restored at boot, %"
            PRIu64 " files shared, %" PRIu64 " membership changes, %" PRIu64 " promotions, %" PRIu64 " transfers\n",
            sum.snapshots, sum.installs, sum.restores, sum.shared, sum.configs, sum.promotions, sum.transfers);
@@ -1902,7 +1936,7 @@ int main(int argc, char **argv) {
     }
     /* A simulator that stopped provoking something passes for the wrong
      * reason. */
-    if (count >= 200 && (!sum.torn || !sum.reads || !sum.truncations || !sum.installs ||
+    if (count >= 200 && (!sum.torn || !sum.reads || !sum.lost || !sum.unknown || !sum.truncations || !sum.installs ||
                          !sum.restores || !sum.shared || !sum.promotions || !sum.transfers)) {
         printf("FAILED: these seeds never exercised something listed above as 0\n");
         return 1;

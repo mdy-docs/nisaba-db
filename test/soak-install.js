@@ -176,11 +176,12 @@ const stuckReport = () => slots
  *   -56 / -57 createIndex or dropIndex this loop has already done
  *   -63 / -64 no leader, or this member is not it -- an election is running
  *             because the member we killed was holding one up
+ *   -80 the same, and the write it interrupted may have landed
  *   -66 the state machine is moving under an install: the member says so
  *       rather than answering out of files it is about to replace
  *   -71 the database was dropped while a request was in flight
  */
-const EXPECTED = new Set([-37, -49, -56, -57, -63, -64, -66, -71]);
+const EXPECTED = new Set([-37, -49, -56, -57, -63, -64, -66, -71, -80]);
 const expected = (err) => EXPECTED.has(err?.code);
 
 /*
@@ -630,14 +631,14 @@ const main = async () => {
         }
         wslot.done++;
       } catch (err) {
-        if (err?.code === -63 || err?.code === -64 || typeof err?.code !== 'number') {
+        if ([-63, -64, -80].includes(err?.code) || typeof err?.code !== 'number') {
           /* Leadership moved, or the socket to it did -- which this soak
            * arranges. Let go and look again rather than treating a correct
            * refusal, or a deliberate kill, as a fault.
            *
            * And ask what landed before writing again. -63/-64 are refusals
-           * that precede the proposal, so they change nothing; a lost socket
-           * says nothing either way, and telling them apart here would be
+           * that changed nothing; -80 and a lost socket
+           * say nothing either way, and telling them apart here would be
            * guessing. Counting is cheap and happens once per interruption. */
           await lead.c.close().catch(() => {});
           lead = null;

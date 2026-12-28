@@ -1124,8 +1124,8 @@ one wave per tick. A request may be any size. Three things to know:
   refusal was protecting — discovering the cap mid-way once left 256 of a
   client's 300 documents landing behind a dropped connection.
 - **A round is no longer atomic in the log.** Losing leadership between
-  waves leaves the committed waves committed and tells the client the
-  write was lost. `updateMany` never had round atomicity anyway (every
+  waves leaves the committed waves committed and tells the client that some
+  or all of it may have been applied (`-80`). `updateMany` never had round atomicity anyway (every
   matched document is its own entry), but the window is wider than one
   append now, and a failure mid-round cannot report a count.
 - **One fsync per wave, not per entry** (`rn_propose_batch`). Every append

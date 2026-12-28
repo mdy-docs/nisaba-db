@@ -289,8 +289,24 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a snapshot under load', 
     expect(staged()).toEqual([]);
   };
 
+  /* To whichever of the first two leads: a busy machine can cost a leader its
+   * place, which is not what is being asked about. Sent again even when it may
+   * have happened, so what comes of it is counted by distinct value. */
+  const insertAtLeader = async (members, doc) => {
+    for (const end = Date.now() + 20000; ; await sleep(20)) {
+      for (const m of members) {
+        try {
+          return await m.db('t').collection('d').insertOne(doc);
+        } catch (e) {
+          if (![-63, -64, -66, -80].includes(e.code) || Date.now() > end) throw e;
+        }
+      }
+    }
+  };
+
   it('a follower goes on being one while an install is put in place', async () => {
     const a = await lagging(2000);
+    const others = [a, await connect(2)];
     const p = await start(3, 0);
     const c = await connect(3);
     let during = 0, old = 0;
@@ -301,16 +317,16 @@ describe.skipIf(!fs.existsSync(NATIVE))('nisaba-server: a snapshot under load', 
         expect(s.applied).toBeLessThan(s.base);
         old += await c.db('t').collection('c').countDocuments({}, { stale: true }).then((n) => n === 1);
         /* And it takes what the leader sends it, which is one more vote. */
-        await a.db('t').collection('d').insertOne({ n: during });
+        await insertAtLeader(others, { n: during });
       }
       await sleep(1);
     }
     expect(during).toBeGreaterThan(2);
     expect(old).toBeGreaterThan(2);
     await holds(c, 2000);
-    const want = (await a.ping()).applied;
-    for (const end = Date.now() + 10000; (await c.ping()).applied < want && Date.now() < end; ) await sleep(10);
-    expect(await c.db('t').collection('d').countDocuments({}, { stale: true })).toBe(during);
+    const arrived = async () => (await c.db('t').collection('d').distinct('n', {}, { stale: true })).length;
+    for (const end = Date.now() + 10000; await arrived() < during && Date.now() < end; ) await sleep(10);
+    expect(await arrived()).toBe(during);
   }, 90000);
 
   it('finishes an install it was killed in the middle of', async () => {

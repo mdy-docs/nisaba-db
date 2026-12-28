@@ -11027,7 +11027,7 @@ TEST(a_deposed_leader_waits_to_learn_what_became_of_its_writes) {
         CHECK_OK(rn_await(n, mine, 1));
         CHECK_OK(rn_await(n, mine + 5, 1));     /* one its log no longer has */
         rn_effects_clear(n);
-        CHECK_OK(rn_step_down(n, 2, 0.0));
+        CHECK_I64(rn_step_down(n, 2, 0.0), 1);
         CHECK_I64(settled_flag(n, mine), -1);
         CHECK_I64((long long)rn_awaiting(n), 2);
 

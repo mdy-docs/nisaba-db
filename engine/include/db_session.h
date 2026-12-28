@@ -134,8 +134,15 @@ extern "C" {
 /* Leadership moved between a write being proposed and it being applied,
  * and the entry at its index is a different leader's. Distinct from
  * DC_ERR_NOT_LEADER because it says something stronger: the write did
- * not happen and no replica holds it, so a retry is safe. */
+ * not happen, no part of it, and never will, so a retry is safe. When
+ * that cannot be shown the answer is DC_ERR_WRITE_UNKNOWN. */
 #define DC_ERR_WRITE_LOST           (-64)
+
+/* Leadership moved while a write was in flight, and this member cannot
+ * say it did not happen: it may have, or part of it did. NOT safe to
+ * retry blindly -- an insert sent again can be stored twice. The caller
+ * reads back, or retries something that is the same done twice. */
+#define DC_ERR_WRITE_UNKNOWN        (-80)
 
 /*
  * This member LEADS, and could not prove it still does in time to answer

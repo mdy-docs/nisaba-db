@@ -116,6 +116,10 @@ typedef struct {
      */
     int      wave_due;
     uint64_t last;
+    uint32_t wave_from;         /* the first command of the wave in flight */
+    /* Some entry of this request was kept, or may have been: it can no
+     * longer be answered "it did not happen". */
+    int      landed;
     int      done;              /* the answer is built and waiting */
     dbuf     answer;
 
@@ -468,11 +472,15 @@ static pending *pending_for_index(replica *r, uint64_t index, dbuf **into) {
     return NULL;
 }
 
-static pending *pending_find(replica *r, uint64_t last) {
-    for (int i = 0; i < REPLICA_MAX_PENDING; i++)
-        if (r->waiting[i].used && !r->waiting[i].done && !r->waiting[i].barrier &&
-            r->waiting[i].last == last)
-            return &r->waiting[i];
+/* The write whose wave in flight holds `index`. A wave is one append, so
+ * its indices are a run. */
+static pending *pending_find(replica *r, uint64_t index) {
+    for (int i = 0; i < REPLICA_MAX_PENDING; i++) {
+        pending *p = &r->waiting[i];
+        if (p->used && !p->done && !p->barrier && p->token && p->wave_from < p->n &&
+            index >= p->indices[p->wave_from] && index <= p->last)
+            return p;
+    }
     return NULL;
 }
 
@@ -3544,8 +3552,8 @@ static void abandon_paused(replica *r, uint64_t token) {
  *
  * WHAT IT COSTS, stated rather than hidden: a round is no longer atomic in
  * the log. If this member loses leadership between waves, the waves that
- * committed stay committed and the client is told the write was lost -- the
- * same shape a mid-list bulkWrite failure already has, and the same shape
+ * committed stay committed and the client is told it may have happened
+ * (DC_ERR_WRITE_UNKNOWN) -- the same shape
  * updateMany has had all along (every matched document is its own entry, so
  * a crash mid-commit was always partial). What is new is that the window is
  * wider than one append.
@@ -3591,6 +3599,7 @@ static int propose_wave(replica *r, pending *p) {
     uint32_t got = 0;
     e = rn_propose_batch(r->node, EL_NORMAL, pv, lv, want,
                          p->indices + p->n, &got);
+    p->wave_from = p->n;
     p->n += got;
     if (got) p->last = p->indices[p->n - 1];
     if (e) return e;
@@ -4829,6 +4838,17 @@ static int stamp_at(dbuf *answer, uint64_t at) {
     return e;
 }
 
+/* A write whose leader is gone. What it is told is what can be shown: that
+ * it did not happen, if a different leader's entries stand where all of
+ * its would have, and otherwise that it may have. */
+static int lost(replica *r, pending *p) {
+    abandon_paused(r, p->token);
+    p->answer.len = 0;
+    int e = refuse(r, p->landed ? DC_ERR_WRITE_UNKNOWN : DC_ERR_WRITE_LOST, &p->answer);
+    p->done = 1;
+    return e;
+}
+
 static int advance(replica *r, pending *p) {
     /*
      * THE ROUND MAY NOT BE FULLY APPENDED YET. A wave settled; if the round
@@ -4870,6 +4890,10 @@ static int advance(replica *r, pending *p) {
     }
 
     p->token = next;
+    if (!replica_is_leader(r)) {    /* there is more to do, and not here */
+        dbuf_free(&cmds);
+        return lost(r, p);
+    }
     e = propose_batch(r, p, &cmds);
     dbuf_free(&cmds);
     if (e == DC_ERR_BATCH_TOO_LARGE) {
@@ -4889,14 +4913,11 @@ static int advance(replica *r, pending *p) {
     return e;
 }
 
-/* A write whose entry a different leader wrote over. It did not happen
- * and no replica holds it, so the client is told exactly that. */
-static int lost(replica *r, pending *p) {
-    abandon_paused(r, p->token);
-    p->answer.len = 0;
-    int e = refuse(r, DC_ERR_WRITE_LOST, &p->answer);
-    p->done = 1;
-    return e;
+/* One entry of a write has settled; the wave has when its last one does. */
+static int settled(replica *r, pending *p, uint64_t index, int how) {
+    if (how != RN_SETTLED_LOST) p->landed = 1;
+    if (index != p->last) return BJ_OK;
+    return how == RN_SETTLED_KEPT ? advance(r, p) : lost(r, p);
 }
 
 /* One field of one row of the resumer's [{d, c, name}] scan. */
@@ -5052,7 +5073,7 @@ int replica_tick(replica *r, uint64_t now) {
         pending *p = &r->waiting[i];
         if (!p->used || p->done || !p->wave_due) continue;
         p->wave_due = 0;
-        int we = propose_wave(r, p);
+        int we = replica_is_leader(r) ? propose_wave(r, p) : lost(r, p);
         if (we == DC_ERR_BATCH_TOO_LARGE) {
             /* Every slot is held by other requests and none of this one's
              * remains in flight, so no settlement is coming to wake it.
@@ -5125,7 +5146,7 @@ int replica_tick(replica *r, uint64_t now) {
             if (kind != RN_EFFECT_SETTLED) continue;
             pending *p = pending_find(r, rn_effect_arg(r->node, i));
             if (!p) continue;   /* nobody is waiting on it any more */
-            e = rn_effect_flag(r->node, i) ? advance(r, p) : lost(r, p);
+            e = settled(r, p, rn_effect_arg(r->node, i), rn_effect_flag(r->node, i));
             if (e) return e;
         }
         rn_effects_clear(r->node);

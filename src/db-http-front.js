@@ -94,7 +94,8 @@
  * write means UNKNOWN, not failed, and is exactly why this side never
  * silently retries one. A -64 IS retried, because its meaning is the
  * opposite of unknown: db_session.h defines it as "the write did not
- * happen and no replica holds it, so a retry is safe". 404 is only
+ * happen, and never will, so a retry is safe"; the server says -80, a
+ * 502 here, when it cannot show that. 404 is only
  * ever about the URL grammar or a session id, never about data.
  *
  * Authentication, TLS, rate limiting, tenancy: a gateway's job, as
@@ -123,9 +124,9 @@ const JSON_HEADERS = {
 
 /** Refusals that are about NOW rather than about the request: a caller
  * should ask again, so they are 503 rather than 400. The codes are the
- * server's (db_session.h): -63 not-the-leader, -64 write-lost ("the
- * write did not happen and no replica holds it, so a retry is safe" --
- * the header's words, which is what licenses retrying a WRITE), -66
+ * server's (db_session.h): -63 not-the-leader, -64 write-lost (the
+ * write did not happen, no part of it, and never will -- which is what
+ * licenses retrying a WRITE; -80, "it may have", is not here), -66
  * leader-without-proof, -44 every-slot-taken. */
 const RETRYABLE = new Set([-63, -64, -66, -44]);
 
@@ -226,6 +227,9 @@ function statusOf(err) {
      * the caller's remedy is a fresh watch, and 410 is HTTP's word for
      * exactly that. */
     if (err.code === -68) return 410;
+    /* The write may have happened. That is what a member going away
+     * mid-request means too, and the caller has the same choice to make. */
+    if (err.code === -80) return 502;
     return RETRYABLE.has(err.code) ? 503 : 400;
   }
   return 502;

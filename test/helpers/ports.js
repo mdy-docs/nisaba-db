@@ -17,7 +17,8 @@ const WINDOWS = {
   'db.concurrency': [24000, 26000],
   'db.backup': [26000, 28000],
   'db.membership': [28000, 29000],
-  'db.snapshot': [29000, 31000]
+  'db.snapshot': [29000, 31000],
+  'db.write-outcome': [31000, 32000]
 };
 
 /* A slot is this wide unless it asks for more, and the pid moves every one

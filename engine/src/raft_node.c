@@ -51,6 +51,9 @@
 #define RN_MAX_READS 64
 
 #define RN_MAX_AWAIT 256
+/* How long a deposed leader waits to learn what became of its proposals, in
+ * election timeouts: enough for several rounds, short enough for a client. */
+#define RN_AWAIT_ELECTIONS 10
 
 /* ... and the queue has to hold the settlements they turn into. One
  * apply pass can finish every one of them, and unlike the per-peer
@@ -301,6 +304,9 @@ struct raft_node {
      */
     struct { uint64_t index, term; } await[RN_MAX_AWAIT];
     uint32_t nawait;
+    /* When a node that stopped leading gives up on learning what became of
+     * its proposals; 0 while it owes none. */
+    int64_t  await_until;
 };
 
 /* The coalescing argument above, as arithmetic the compiler checks:
@@ -317,7 +323,8 @@ _Static_assert(RN_MAX_EFF >= RN_MAX_PEERS * 3 + 8 + RN_MAX_AWAIT,
 static int stands_now(const raft_node *n);
 static void flush_pending(raft_node *n, int ok);
 static void lose_reads(raft_node *n);
-static void settle_all_lost(raft_node *n);
+static void settle_all_unknown(raft_node *n);
+static void settle_displaced(raft_node *n);
 static int  votes_now(const raft_node *n);
 static int  config_busy(const raft_node *n);
 
@@ -469,7 +476,7 @@ void rn_stop(raft_node *n) {
     /* A stopped node answers nothing further, so anything it still owes
      * is owed now or never (raft_node.h's "every registered wait
      * terminates"). The host drains after this call like any other. */
-    settle_all_lost(n);
+    settle_all_unknown(n);
     lose_reads(n);
 }
 
@@ -644,12 +651,15 @@ static void become_follower(raft_node *n, uint64_t term, uint64_t leader_id,
     arm_election(n, random01);
     /* Whatever membership change this node was carrying, it is not the
      * one who can finish it now. Everyone waiting gets a redirect rather
-     * than a promise nobody will keep -- and the same goes for every
-     * ordinary proposal in flight: a node that has stopped leading can
-     * promise nothing about entries it has not applied. */
+     * than a promise nobody will keep. */
     n->config_in_flight = 0;
     flush_pending(n, 0);
-    settle_all_lost(n);
+    /* An ordinary proposal goes on waiting. Another member may hold it and
+     * the next leader may commit it, so nothing can be said about it yet --
+     * least of all that it did not happen. The log says which in the
+     * ordinary course; the deadline is for when no leader follows. */
+    if (n->nawait && !n->await_until)
+        n->await_until = n->now + RN_AWAIT_ELECTIONS * n->max_election;
     /* A read this node was proving is a read it can no longer prove. */
     lose_reads(n);
     /* A transfer that was armed has arrived at its destination state:
@@ -763,6 +773,7 @@ static int become_leader(raft_node *n) {
         n->peers[i].answered = 0;
         n->peers[i].inflight = 0;
     }
+    settle_displaced(n);
     set_role(n, RAFT_LEADER);
 
     /*
@@ -1549,6 +1560,9 @@ static int handle_install(raft_node *n, uint64_t corr,
                     }
                     uint64_t boundary = n->recv.index;
                     install_abort(n);
+                    /* The log that would have said what became of them is
+                     * being replaced by one that starts past them. */
+                    settle_all_unknown(n);
                     emit(n, RN_EFFECT_INSTALLED, boundary, 0);
                 }
             }
@@ -1854,6 +1868,7 @@ uint64_t rn_transfer_target(const raft_node *n) {
 int rn_tick(raft_node *n, int64_t now, double random01) {
     if (!n->running) return BJ_OK;
     n->now = now;
+    if (n->await_until && now >= n->await_until) settle_all_unknown(n);
     if (n->quiesced) return BJ_OK;
 
     if (n->role == RAFT_LEADER) {
@@ -2680,34 +2695,67 @@ uint32_t rn_awaiting(const raft_node *n) { return n ? n->nawait : 0; }
 uint32_t rn_max_await(void) { return RN_MAX_AWAIT; }
 
 /*
- * Answer everything at or below `floor`, and keep the rest.
+ * Answer everything that `floor` having been applied decides, and keep the
+ * rest.
  *
- * `kept` is read from the LOG, not assumed from the fact that the index
- * applied: an entry at your index is not your entry. Compacted away is
- * the same answer as overwritten -- a log based past the index cannot
- * vouch for what was there, and vouching anyway is precisely the lenient
- * direction that turns a lost write into a reported success.
+ * Read from the LOG, not assumed from the fact that the index applied: an
+ * entry at your index is not your entry. Three things can be known:
+ *
+ *   KEPT     the entry at its index is committed and is of its term.
+ *   LOST     a committed entry at or before its index is of a LATER term.
+ *            Terms never fall along a log, so no committed log can hold it.
+ *            (Being cut from THIS log proves nothing: another member may
+ *            still hold it, and be elected.)
+ *   UNKNOWN  the log starts past its index, so it cannot say.
  */
 static void settle_through(raft_node *n, uint64_t floor) {
+    uint64_t floor_term = 0;
+    if (elog_term_at(n->log, floor, &floor_term) != BJ_OK) floor_term = 0;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < n->nawait; i++) {
-        uint64_t index = n->await[i].index;
-        if (index > floor) { n->await[keep++] = n->await[i]; continue; }
+        const uint64_t index = n->await[i].index, term = n->await[i].term;
         uint64_t at_term = 0;
-        int kept = elog_term_at(n->log, index, &at_term) == BJ_OK &&
-                   at_term == n->await[i].term;
-        emit(n, RN_EFFECT_SETTLED, index, kept);
+        int how;
+        if (index > floor) {
+            if (floor_term <= term) { n->await[keep++] = n->await[i]; continue; }
+            how = RN_SETTLED_LOST;
+        } else if (elog_term_at(n->log, index, &at_term) != BJ_OK) {
+            how = RN_SETTLED_UNKNOWN;
+        } else {
+            how = at_term == term ? RN_SETTLED_KEPT : RN_SETTLED_LOST;
+        }
+        emit(n, RN_EFFECT_SETTLED, index, how);
     }
     n->nawait = keep;
+    if (!keep) n->await_until = 0;
 }
 
-/* Nobody is left holding a request this node can no longer finish. A
- * step-down or a stop makes every outstanding proposal unanswerable
- * here, whatever its index says. */
-static void settle_all_lost(raft_node *n) {
-    for (uint32_t i = 0; i < n->nawait; i++)
-        emit(n, RN_EFFECT_SETTLED, n->await[i].index, 0);
-    n->nawait = 0;
+/* Nobody is left holding a request this node can no longer finish. What a
+ * node proposed in the term it is leading now is not that: it can. */
+static void settle_all_unknown(raft_node *n) {
+    const int leading = n->running && n->role == RAFT_LEADER;
+    const uint64_t term = elog_current_term(n->log);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < n->nawait; i++) {
+        if (leading && n->await[i].term == term) { n->await[keep++] = n->await[i]; continue; }
+        emit(n, RN_EFFECT_SETTLED, n->await[i].index, RN_SETTLED_UNKNOWN);
+    }
+    n->nawait = keep;
+    n->await_until = 0;
+}
+
+/* About to lead again, on a log that has lost some of what this node
+ * proposed before. Their indices are about to be given to other entries,
+ * and one index cannot be owed two answers. */
+static void settle_displaced(raft_node *n) {
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < n->nawait; i++) {
+        uint64_t at_term = 0;
+        if (elog_term_at(n->log, n->await[i].index, &at_term) == BJ_OK &&
+            at_term == n->await[i].term) { n->await[keep++] = n->await[i]; continue; }
+        emit(n, RN_EFFECT_SETTLED, n->await[i].index, RN_SETTLED_UNKNOWN);
+    }
+    n->nawait = keep;
 }
 
 void rn_applied(raft_node *n, uint64_t index) {

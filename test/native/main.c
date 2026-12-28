@@ -10984,8 +10984,8 @@ TEST(an_entry_overwritten_at_your_index_is_not_your_entry) {
     rn_applied(n, replaced_at);
 
     CHECK_I64((long long)rn_awaiting(n), 0);
-    CHECK_I64(settled_flag(n, kept_at), 1);      /* untouched: still ours */
-    CHECK_I64(settled_flag(n, doomed_at), 0);    /* overwritten: not ours */
+    CHECK_I64(settled_flag(n, kept_at), RN_SETTLED_KEPT);      /* still ours */
+    CHECK_I64(settled_flag(n, doomed_at), RN_SETTLED_LOST);    /* overwritten */
 
     /* And nobody is left holding one. A node that stops answers what it
      * still owes, or the client waits forever. */
@@ -10995,12 +10995,71 @@ TEST(an_entry_overwritten_at_your_index_is_not_your_entry) {
     CHECK_I64((long long)rn_awaiting(n), 1);
     rn_stop(n);
     CHECK_I64((long long)rn_awaiting(n), 0);
-    CHECK_I64(settled_flag(n, orphan), 0);
+    CHECK_I64(settled_flag(n, orphan), RN_SETTLED_UNKNOWN);
 
     bj_builder_free(members);
     rn_free(n);
     elog_free(log);
     memfs_free(fs);
+}
+
+TEST(a_deposed_leader_waits_to_learn_what_became_of_its_writes) {
+    /*
+     * Stepping down says nothing about a proposal: another member may hold
+     * it and the next leader commit it. What the log goes on to say does.
+     */
+    enum { AT_KEPT, AT_LOST, AT_NEVER, WAYS };
+    for (int way = 0; way < WAYS; way++) {
+        memfs *fs = memfs_new();
+        CHECK_FATAL(fs != NULL);
+        bj_io io;
+        CHECK_FATAL(memfs_open(fs, "raft.bj", &io) == BJ_OK);
+        elog *log = elog_create(&io);
+        CHECK_FATAL(log != NULL);
+        raft_node *n = rn_new(1, log);
+        CHECK_FATAL(n != NULL);
+        rn_set_timing(n, 100, 200, 20);
+        rn_start(n, 0, 0.0);
+
+        CHECK_OK(elog_set_hard_state(log, 1, 1));
+        uint64_t mine = 0, after = 0;
+        CHECK_OK(elog_append(log, 1, EL_NORMAL, (const uint8_t *)"a", 1, &mine));
+        CHECK_OK(rn_await(n, mine, 1));
+        CHECK_OK(rn_await(n, mine + 5, 1));     /* one its log no longer has */
+        rn_effects_clear(n);
+        CHECK_OK(rn_step_down(n, 2, 0.0));
+        CHECK_I64(settled_flag(n, mine), -1);
+        CHECK_I64((long long)rn_awaiting(n), 2);
+
+        if (way == AT_KEPT) {
+            /* The next leader had it, and its own first entry covers it. */
+            CHECK_OK(elog_append(log, 2, EL_NOOP, (const uint8_t *)"", 0, &after));
+            rn_applied(n, mine);
+            CHECK_I64(settled_flag(n, mine), RN_SETTLED_KEPT);
+            CHECK_I64(settled_flag(n, mine + 5), -1);
+            /* A later term is committed below the other: it cannot follow. */
+            rn_applied(n, after);
+            CHECK_I64(settled_flag(n, mine + 5), RN_SETTLED_LOST);
+        } else if (way == AT_LOST) {
+            CHECK_OK(elog_truncate_from(log, mine));
+            CHECK_I64(settled_flag(n, mine), -1);   /* cut here is not gone */
+            CHECK_OK(elog_append(log, 2, EL_NOOP, (const uint8_t *)"", 0, &after));
+            rn_applied(n, after);
+            CHECK_I64(settled_flag(n, mine), RN_SETTLED_LOST);
+        } else {
+            /* No leader follows, and nobody waits for ever. */
+            rn_quiesce(n);
+            CHECK_OK(rn_tick(n, 1000, 0.0));
+            CHECK_I64(settled_flag(n, mine), -1);
+            CHECK_OK(rn_tick(n, 2000, 0.0));
+            CHECK_I64(settled_flag(n, mine), RN_SETTLED_UNKNOWN);
+            CHECK_I64(settled_flag(n, mine + 5), RN_SETTLED_UNKNOWN);
+        }
+        CHECK_I64((long long)rn_awaiting(n), 0);
+        rn_free(n);
+        elog_free(log);
+        memfs_free(fs);
+    }
 }
 
 TEST(adopting_an_install_moves_the_log_and_leaves_the_files) {
@@ -13428,6 +13487,7 @@ int main(void) {
     RUN(effects_coalesce_rather_than_pile_up_and_a_loss_is_never_silent);
     RUN(join_leave_and_timeout_now_are_answered_without_a_host);
     RUN(a_leader_streams_its_own_snapshot_with_no_host_to_read_the_files);
+    RUN(a_deposed_leader_waits_to_learn_what_became_of_its_writes);
     RUN(adopting_an_install_moves_the_log_and_leaves_the_files);
     RUN(an_entry_overwritten_at_your_index_is_not_your_entry);
     RUN(an_install_crosses_two_c_nodes_and_nothing_else);

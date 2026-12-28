@@ -120,7 +120,7 @@ the class:
 | --- | --- |
 | 400 | the request is wrong (the code says how; `dc_strerror` text in `msg`) |
 | 503 | true right now, ask again: `-63` not-the-leader, `-64` write-lost-to-an-election, `-66` leader-without-quorum-proof, `-44` no free slot |
-| 502 | the member went away mid-request — for a write this means UNKNOWN, not failed, and the front end never retries one on your behalf |
+| 502 | the member went away mid-request, or `-80`: leadership moved and the write may have been applied — for a write this means UNKNOWN, not failed, and the front end never retries one on your behalf |
 | 404 | the URL grammar or a session id; never about data |
 
 ## Sessions: cursors need a connection, HTTP has none
@@ -205,10 +205,11 @@ place: the member is right, the quorum is catching its breath.
 
 Only refusals are retried. A `-63` is the server declining *before*
 doing anything, and a `-64` is the server saying a proposed write was
-lost to an election — "did not happen and no replica holds it, so a
-retry is safe" (`db_session.h`) — so re-asking is safe for both. A
-transport failure mid-request is 502 because the answer is unknown, and
-only the caller knows whether its write is safe to repeat.
+lost to an election — it did not happen, no part of it, and never will
+(`db_session.h`) — so re-asking is safe for both. A transport failure
+mid-request is 502 because the answer is unknown, and so is a `-80`, the
+server saying it cannot tell. Only the caller knows whether its write is
+safe to repeat.
 
 ## The JavaScript client for this grammar
 

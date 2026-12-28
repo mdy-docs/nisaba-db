@@ -1275,9 +1275,11 @@ describe.skipIf(!enabled)('a busy server: long reads on reader threads', () => {
      * control, and it is a control rather than a remembered number because
      * it measures THIS machine while it is as loaded as the other run is.
      *
-     * The bound is 1.6x against a measured 3.4x. Wide because CI is shared
-     * and its cores are not: what it excludes is a pool that serializes,
-     * which is the failure worth a test -- N workers behind one lock read
+     * The bound is 1.6x against a measured 3.4x, for four workers. A CI
+     * runner has four cores and so gets two, whose ceiling is 2x and which
+     * measured 1.53x to 1.56x on a bad day: for them it is 1.3x. Wide because
+     * CI is shared: what it excludes is a pool that serializes, at about
+     * 1x, which is the failure worth a test -- N workers behind one lock read
      * exactly like one worker, and every assertion above would still pass.
      */
     const SCANNERS = 4;
@@ -1338,7 +1340,7 @@ describe.skipIf(!enabled)('a busy server: long reads on reader threads', () => {
     const scaled = many.rate / one.rate;
     expect(scaled, `${workers} workers did ${many.rate.toFixed(1)} scans/s` +
                    ` against ${one.rate.toFixed(1)} on the serving thread` +
-                   ` (${scaled.toFixed(2)}x)`).toBeGreaterThan(1.6);
+                   ` (${scaled.toFixed(2)}x)`).toBeGreaterThan(workers > 2 ? 1.6 : 1.3);
   }, 240000);
 
   it.skipIf(CPUS < 4 || SANITIZED)('costs a bounded, non-growing amount of memory per worker', async () => {
